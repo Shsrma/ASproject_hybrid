@@ -1,122 +1,82 @@
 package com.blocksharecloud;
 
 import com.sun.net.httpserver.HttpServer;
-import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpExchange;
+import com.blocksharecloud.handler.VerifyHandler;
+import com.blocksharecloud.handler.TimezoneHandler;
+import com.blocksharecloud.handler.TranslationHandler;
 
-import java.io.*;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.time.*;
-import java.time.format.DateTimeFormatter;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.concurrent.Executors;
 
+/**
+ * Main entry point for BlockShareCloud Java microservice.
+ * 
+ * Provides HTTP API endpoints for:
+ * - /verify: Blockchain verification
+ * - /timezone: Timezone information
+ * - /translate: Text translation
+ */
 public class Main {
 
-    public static void main(String[] args) throws Exception {
+    private static final int DEFAULT_PORT = 9000;
+    private static final int THREAD_POOL_SIZE = 10;
 
-        // REQUIRED FIX (Java 25+ CORS & header protection)
+    public static void main(String[] args) throws Exception {
+        // Allow restricted headers for Java 25+ compatibility
         System.setProperty("sun.net.http.allowRestrictedHeaders", "true");
 
-        int port = 9000;
+        int port = Integer.parseInt(System.getenv().getOrDefault("JAVA_PORT", String.valueOf(DEFAULT_PORT)));
 
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        // Create HTTP server
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
 
+        // Register request handlers
         server.createContext("/verify", new VerifyHandler());
         server.createContext("/timezone", new TimezoneHandler());
-        server.createContext("/translate", new TranslateHandler());
+        server.createContext("/translate", new TranslationHandler());
 
-        server.setExecutor(Executors.newFixedThreadPool(10));
+        // Health check endpoint
+        server.createContext("/health", exchange -> {
+            sendJson(exchange, "{ \"status\": \"healthy\" }", 200);
+        });
 
-        System.out.println("Java microservice running at http://127.0.0.1:" + port);
+        // Set up thread pool
+        server.setExecutor(Executors.newFixedThreadPool(THREAD_POOL_SIZE));
+
+        // Start server
         server.start();
+        System.out.println("BlockShareCloud Java microservice started on http://0.0.0.0:" + port);
+        System.out.println("Endpoints:");
+        System.out.println("  - POST /verify    : Verify blockchain block");
+        System.out.println("  - GET  /timezone  : Get timezone information");
+        System.out.println("  - GET  /translate : Translate text");
+        System.out.println("  - GET  /health    : Health check");
     }
 
-    static void sendJson(HttpExchange t, String json, int status) throws IOException {
-        t.getResponseHeaders().set("Content-Type", "application/json");
-        t.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+    /**
+     * Send JSON response with appropriate headers.
+     *
+     * @param exchange HTTP exchange
+     * @param json JSON response body
+     * @param status HTTP status code
+     * @throws IOException if I/O error occurs
+     */
+    public static void sendJson(HttpExchange exchange, String json, int status) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        t.sendResponseHeaders(status, bytes.length);
-        try (OutputStream os = t.getResponseBody()) {
+        exchange.sendResponseHeaders(status, bytes.length);
+
+        try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
+            os.flush();
         }
-    }
-}
-
-class VerifyHandler implements HttpHandler {
-    @Override
-    public void handle(HttpExchange t) throws IOException {
-
-        String requestBody =
-                new BufferedReader(new InputStreamReader(t.getRequestBody()))
-                        .lines().reduce("", (a, b) -> a + b);
-
-        String response =
-                "{ \"status\": \"verified\", \"details\": " + requestBody + " }";
-
-        Main.sendJson(t, response, 200);
-    }
-}
-
-class TimezoneHandler implements HttpHandler {
-    @Override
-    public void handle(HttpExchange t) throws IOException {
-
-        Map<String, String> queryParams = new HashMap<>();
-
-        String q = t.getRequestURI().getRawQuery();
-        if (q != null) {
-            for (String p : q.split("&")) {
-                String[] kv = p.split("=");
-                if (kv.length == 2) {
-                    queryParams.put(kv[0], kv[1]);
-                }
-            }
-        }
-
-        String region = queryParams.getOrDefault("region", "UTC");
-
-        // FIX: Prevent crash if timezone invalid
-        ZoneId zone;
-        try {
-            zone = ZoneId.of(region);
-        } catch (Exception e) {
-            zone = ZoneId.of("UTC");
-        }
-
-        ZonedDateTime now = ZonedDateTime.now(zone);
-
-        String json =
-                "{ \"timezone\": \"" + region + "\", " +
-                        "\"datetime\": \"" + now.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME) + "\" }";
-
-        Main.sendJson(t, json, 200);
-    }
-}
-
-class TranslateHandler implements HttpHandler {
-    @Override
-    public void handle(HttpExchange t) throws IOException {
-
-        String q = t.getRequestURI().getRawQuery();
-        Map<String, String> params = new HashMap<>();
-
-        if (q != null) {
-            for (String p : q.split("&")) {
-                String[] kv = p.split("=");
-                if (kv.length == 2) {
-                    params.put(kv[0], kv[1]);
-                }
-            }
-        }
-
-        String text = params.getOrDefault("text", "Hello");
-        String lang = params.getOrDefault("lang", "en");
-
-        String json =
-                "{ \"text\": \"" + text + "\", \"lang\": \"" + lang + "\" }";
-
-        Main.sendJson(t, json, 200);
     }
 }

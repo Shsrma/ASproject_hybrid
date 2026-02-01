@@ -1,0 +1,93 @@
+version: '3.9'
+
+services:
+  ipfs:
+    image: ipfs/go-ipfs:latest
+    container_name: blocksharecloud-ipfs
+    ports:
+      - "5001:5001"
+      - "8080:8080"
+    volumes:
+      - ipfs-data:/data/ipfs
+    environment:
+      IPFS_PROFILE: server
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ipfs", "dag", "stat", "QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsHCHxiaXz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  java-service:
+    build:
+      context: ./java
+      dockerfile: Dockerfile
+    container_name: blocksharecloud-java
+    ports:
+      - "9000:9000"
+    environment:
+      JAVA_PORT: 9000
+    depends_on:
+      - ipfs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  flask-app:
+    build:
+      context: .
+      dockerfile: python/Dockerfile
+    container_name: blocksharecloud-api
+    ports:
+      - "5000:5000"
+    environment:
+      FLASK_ENV: production
+      FLASK_APP: blocksharecloud.app:create_app
+      IPFS_HOST: http://ipfs:5001
+      JAVA_API_URL: http://java-service:9000
+      LOG_LEVEL: INFO
+      BLOCKCHAIN_PERSISTENCE: file
+      BLOCKCHAIN_DB_PATH: /data/blockchain.json
+    volumes:
+      - ./python/uploads:/app/uploads
+      - ./python/downloads:/app/downloads
+      - ./data:/data
+      - ./logs:/app/logs
+    depends_on:
+      ipfs:
+        condition: service_healthy
+      java-service:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  nginx:
+    image: nginx:alpine
+    container_name: blocksharecloud-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - ./logs/nginx:/var/log/nginx
+    depends_on:
+      - flask-app
+    restart: unless-stopped
+
+volumes:
+  ipfs-data:
+    driver: local
+
+networks:
+  default:
+    name: blocksharecloud-network
+    driver: bridge

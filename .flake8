@@ -1,0 +1,33 @@
+# Linting configuration for flake8
+
+[flake8]
+# Max line length (PEP 8 recommends 79, we use 100 for reasonable width)
+max-line-length = 100
+
+# Exclude directories/files
+exclude =
+    .git,
+    __pycache__,
+    .pytest_cache,
+    .venv,
+    venv,
+    env,
+    build,
+    dist,
+    *.egg-info
+
+# Ignore specific warnings
+# E203: Whitespace before ':'
+# W503: Line break before binary operator
+ignore =
+    E203,
+    W503
+
+# Count number of errors and warnings
+count = True
+
+# Show statistics for each type of violation
+statistics = True
+
+# Show line numbers
+show-source = True

@@ -6,7 +6,114 @@ uploads/
 downloads/
 go-ipfs.tar.gz
 install.sh
+# Git ignore file for BlockShareCloud
+
+# ========== ENVIRONMENT & SECRETS ==========
+.env
+.env.local
+.env.*.local
+.env.production
+secrets/
+*.key
+*.pem
+*.crt
+*.p12
+*.p8
+
+# ========== SENSITIVE DATA ==========
+uploads/
+downloads/
+data/
+*.db
+*.sqlite
+*.sqlite3
+blockchain.json
+
+# ========== PYTHON ARTIFACTS ==========
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+.eggs/
+*.egg-info/
+*.egg
+MANIFEST
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ========== VIRTUAL ENVIRONMENTS ==========
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.venv/
+
+# ========== TESTING & COVERAGE ==========
+.pytest_cache/
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+htmlcov/
+*.cover
+.hypothesis/
+
+# ========== IDE & EDITOR ==========
+.vscode/
+.idea/
+*.swp
+*.swo
+*.sublime-workspace
+*.sublime-project
+.DS_Store
+.env.swp
+*~
+.project
+.pydevproject
+.settings/
+*.sublime-workspace
+
+# ========== OS ==========
+.DS_Store
+Thumbs.db
 *.log
+logs/
+
+# ========== JAVA ==========
+target/
+.gradle/
+out/
+*.class
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+
+# ========== NODE/FRONTEND ==========
+node_modules/
+npm-debug.log
+yarn-error.log
+dist/
+.angular/
+
+# ========== TEMP FILES ==========
+*.tmp
+*.bak
+*~
+.~*
+
+# ========== DOCUMENTATION BUILD ==========
+docs/_build/
+site/
 *.tmp
 *.swp
 *~
