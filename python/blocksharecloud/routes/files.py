@@ -1,5 +1,7 @@
 """File upload and download routes."""
 
+import hashlib
+import io
 import logging
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from blocksharecloud.exceptions import (
 )
 from blocksharecloud.services.validators import FileValidator, IPFSValidator
 from blocksharecloud.services.java_bridge import JavaBridge
+from blocksharecloud.utils.hash_utils import calculate_file_hash, verify_file_hash
 from werkzeug.utils import secure_filename
 
 logger = logging.getLogger(__name__)
@@ -53,6 +56,10 @@ def upload_file():
             logger.warning(f"Upload validation failed: {e}")
             return jsonify({"error": str(e)}), 400
 
+        # Calculate file hash for integrity verification
+        file_hash = hashlib.sha256(file_data).hexdigest()
+        logger.debug(f"Calculated SHA-256 hash: {file_hash}")
+
         # Save file temporarily
         upload_folder = current_app.config["UPLOAD_FOLDER"]
         upload_folder.mkdir(exist_ok=True, parents=True)
@@ -89,7 +96,9 @@ def upload_file():
             block_data = {
                 "file_name": safe_filename,
                 "ipfs_hash": ipfs_hash,
-                "file_size": len(file_data)
+                "file_size": len(file_data),
+                "file_hash": file_hash,  # SHA-256 hash for integrity
+                "hash_algorithm": "sha256"
             }
             blockchain.create_block(block_data)
             logger.info(f"Recorded {safe_filename} in blockchain")
@@ -113,6 +122,8 @@ def upload_file():
             "ipfs_hash": ipfs_hash,
             "filename": safe_filename,
             "file_size": len(file_data),
+            "file_hash": file_hash,
+            "hash_algorithm": "sha256",
             "verification": verify_result
         }), 201
 
@@ -168,6 +179,23 @@ def download_file(ipfs_hash: str):
         except IPFSError as e:
             logger.error(f"IPFS download failed: {e}")
             return jsonify({"error": "Download failed"}), 502
+
+        # Verify file hash if stored in blockchain
+        expected_hash = block.data.get("file_hash")
+        hash_algorithm = block.data.get("hash_algorithm", "sha256")
+        
+        if expected_hash:
+            if not verify_file_hash(temp_path, expected_hash, hash_algorithm):
+                logger.error(f"File hash mismatch for {ipfs_hash}")
+                # Clean up corrupted file
+                try:
+                    Path(temp_path).unlink()
+                except OSError:
+                    pass
+                return jsonify({
+                    "error": "File integrity check failed. File may be corrupted."
+                }), 500
+            logger.info(f"File hash verified for {ipfs_hash}")
 
         # Rename to original filename
         final_path = download_folder / original_filename
