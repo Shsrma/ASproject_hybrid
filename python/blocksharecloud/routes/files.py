@@ -3,9 +3,11 @@
 import hashlib
 import io
 import logging
+import os
 from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request, send_file
+from werkzeug.exceptions import HTTPException
 
 from blocksharecloud.core.blockchain import Blockchain
 from blocksharecloud.core.ipfs_client import IPFSClient
@@ -127,6 +129,12 @@ def upload_file():
             "verification": verify_result
         }), 201
 
+    except HTTPException:
+        # Let Flask/Werkzeug HTTP errors (e.g. 413 from MAX_CONTENT_LENGTH,
+        # raised lazily the moment request.files/request.form is first
+        # accessed) propagate to their own error handlers instead of being
+        # swallowed here and reported as a generic 500.
+        raise
     except Exception as e:
         logger.exception("Unexpected error in upload_file")
         return jsonify({"error": "Internal server error"}), 500
@@ -197,12 +205,19 @@ def download_file(ipfs_hash: str):
                 }), 500
             logger.info(f"File hash verified for {ipfs_hash}")
 
-        # Rename to original filename
+        # Move into place under its original filename. os.replace (unlike
+        # Path.rename/os.rename) is documented to atomically overwrite an
+        # existing destination on both POSIX and Windows; repeated
+        # downloads of the same file previously failed on Windows with
+        # WinError 183 ("Cannot create a file when that file already
+        # exists") because rename() there refuses to replace an existing
+        # destination. Re-downloading the same file is expected to
+        # overwrite its own previous download output.
         final_path = download_folder / original_filename
         try:
-            Path(temp_path).rename(final_path)
+            os.replace(temp_path, final_path)
         except OSError as e:
-            logger.error(f"Failed to rename file: {e}")
+            logger.error(f"Failed to move downloaded file into place: {e}")
             return jsonify({"error": "File operation failed"}), 500
 
         try:
@@ -211,6 +226,8 @@ def download_file(ipfs_hash: str):
             logger.error(f"Failed to send file: {e}")
             return jsonify({"error": "Send failed"}), 500
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Unexpected error in download_file")
         return jsonify({"error": "Internal server error"}), 500

@@ -1,10 +1,12 @@
 """Health check and status routes."""
 
 import logging
+from pathlib import Path
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, current_app, jsonify
 
 from blocksharecloud.core.blockchain import Blockchain
+from blocksharecloud.exceptions import BlockchainError
 
 logger = logging.getLogger(__name__)
 
@@ -30,24 +32,46 @@ def status():
     """
     Get application status and statistics.
 
+    Reports the actual configured ledger (not a throwaway in-memory
+    chain), and distinguishes overall application availability from the
+    blockchain subsystem's health: the app is "ok" (it is up and able to
+    answer requests) even if the persisted ledger turns out to be
+    missing or corrupted, which is reported separately under
+    ``blockchain``. Only the ledger's filename (not its full filesystem
+    path) is reported, to avoid exposing internal directory structure in
+    a public response.
+
     Returns:
         JSON with status information
     """
-    try:
-        blockchain = Blockchain()
-        chain_valid = blockchain.is_valid()
+    persistence_mode = current_app.config.get("BLOCKCHAIN_PERSISTENCE", "memory")
+    db_path = current_app.config.get("BLOCKCHAIN_DB_PATH")
+    use_file = bool(persistence_mode == "file" and db_path)
 
-        return jsonify({
-            "status": "ok",
-            "blockchain": {
-                "blocks": len(blockchain.chain),
-                "valid": chain_valid,
-                "genesis": blockchain.chain[0].hash if blockchain.chain else None
-            }
-        }), 200
-    except Exception as e:
-        logger.error(f"Status check failed: {e}")
-        return jsonify({
-            "status": "error",
-            "error": str(e)
-        }), 500
+    blockchain_status = {
+        "persistence": "file" if use_file else "memory",
+        "ledger_file": Path(db_path).name if use_file else None,
+    }
+
+    try:
+        blockchain = Blockchain(db_path if use_file else None)
+        blockchain_status.update({
+            "available": True,
+            "valid": blockchain.is_valid(),
+            "blocks": len(blockchain.chain),
+        })
+    except BlockchainError as e:
+        # A missing-but-expected or corrupted ledger means the blockchain
+        # subsystem is unhealthy, but the application itself is still up
+        # and able to serve this (and other) requests.
+        logger.error(f"Blockchain status check failed: {e}")
+        blockchain_status.update({
+            "available": False,
+            "valid": False,
+            "blocks": None,
+        })
+
+    return jsonify({
+        "status": "ok",
+        "blockchain": blockchain_status,
+    }), 200

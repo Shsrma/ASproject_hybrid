@@ -97,8 +97,17 @@ class TestIPFSValidator:
     """Tests for IPFSValidator."""
 
     def test_validate_hash_valid(self):
-        """Test valid IPFS hash."""
-        valid_hash = "QmYwAPJzode84NdhT7oWCEFuCSxEN1DqwxTLJMApkJeDQ"
+        """Test valid IPFS hash.
+
+        A real CIDv0 is exactly 46 characters: the "Qm" prefix plus 44
+        base58 characters (it's a base58-encoded SHA-256 multihash). The
+        previous fixture here was one character short (45 total), so it
+        was correctly rejected by IPFSValidator's regex, which encodes
+        the real CIDv0 length requirement; the fixture, not the
+        validator, was wrong.
+        """
+        valid_hash = "QmYwAPJzode84NdhT7oWCEFuCSxEN1DqwxTLJMApkJeDQx"
+        assert len(valid_hash) == 46
         # Should not raise
         IPFSValidator.validate_hash(valid_hash)
 

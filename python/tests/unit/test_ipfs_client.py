@@ -1,6 +1,7 @@
 """Unit tests for IPFS client."""
 
 import pytest
+import requests
 from unittest.mock import MagicMock, patch, mock_open
 from pathlib import Path
 
@@ -46,8 +47,18 @@ class TestIPFSClient:
 
     @patch('blocksharecloud.core.ipfs_client.requests.post')
     def test_upload_file_api_error(self, mock_post):
-        """Test upload with API error."""
-        mock_post.side_effect = Exception("Connection failed")
+        """Test upload with API error.
+
+        IPFSClient only converts requests.RequestException (what the
+        requests library actually raises for a connection failure) into
+        IPFSError, deliberately leaving truly unexpected exceptions to
+        propagate rather than being mislabeled as an IPFS error. A bare
+        Exception("Connection failed") doesn't match what a real network
+        failure from `requests` raises, so it isn't converted and was
+        incorrectly used here; requests.exceptions.ConnectionError is the
+        realistic failure this test means to simulate.
+        """
+        mock_post.side_effect = requests.exceptions.ConnectionError("Connection failed")
 
         client = IPFSClient()
         with pytest.raises(IPFSError):
@@ -80,8 +91,14 @@ class TestIPFSClient:
 
     @patch('blocksharecloud.core.ipfs_client.requests.post')
     def test_download_file_api_error(self, mock_post):
-        """Test download with API error."""
-        mock_post.side_effect = Exception("Connection failed")
+        """Test download with API error.
+
+        See test_upload_file_api_error: a real `requests` connection
+        failure raises requests.exceptions.ConnectionError, which is what
+        IPFSClient actually converts to IPFSError. A bare Exception isn't
+        a realistic simulation of that failure mode.
+        """
+        mock_post.side_effect = requests.exceptions.ConnectionError("Connection failed")
 
         client = IPFSClient()
         with pytest.raises(IPFSError):
@@ -129,8 +146,12 @@ class TestIPFSClient:
 
     @patch('blocksharecloud.core.ipfs_client.requests.get')
     def test_get_file_size_api_error(self, mock_get):
-        """Test file size with API error."""
-        mock_get.side_effect = Exception("Connection failed")
+        """Test file size with API error.
+
+        See test_upload_file_api_error for why ConnectionError (not a
+        bare Exception) is the realistic failure to simulate here.
+        """
+        mock_get.side_effect = requests.exceptions.ConnectionError("Connection failed")
 
         client = IPFSClient()
         with pytest.raises(IPFSError):

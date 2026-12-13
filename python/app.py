@@ -1,4 +1,17 @@
 # app.py
+#
+# NOTE (Milestone 2 backend audit): this is a standalone legacy prototype
+# Flask app, separate from the canonical application factory at
+# blocksharecloud.app:create_app(). It is NOT referenced by any current
+# deployment entry point — python/Dockerfile, docker-compose.yml, the
+# Makefile's `run`/`dev` targets, python/wsgi.py, vercel.json, and
+# api/index.py all use blocksharecloud.app:create_app() exclusively. It
+# also imports a different, older, never-updated Blockchain
+# implementation from the top-level python/blockchain.py module (not
+# python/blocksharecloud/core/blockchain.py, which received the Milestone
+# 1 integrity/concurrency repair). Left in place rather than deleted,
+# since removing it is outside this milestone's scope, but it should not
+# be treated as a supported entry point or run in production.
 
 from flask import Flask, request, render_template, send_file, jsonify
 import os
