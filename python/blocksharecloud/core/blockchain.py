@@ -3,11 +3,55 @@
 import hashlib
 import json
 import logging
+import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from filelock import FileLock, Timeout as FileLockTimeout
+
+from blocksharecloud.exceptions import BlockchainError
+
 logger = logging.getLogger(__name__)
+
+# Fields that must be present on every serialized block.
+_REQUIRED_BLOCK_FIELDS = ("index", "timestamp", "data", "previous_hash", "hash")
+
+# Seconds to wait for the cross-process ledger lock before giving up.
+_LOCK_TIMEOUT_SECONDS = 30
+
+
+class _DoubleLock:
+    """Acquire an in-process thread lock, then an optional cross-process file lock.
+
+    The thread lock is held first so that only one thread of this process
+    ever contends for the file lock at a time; the file lock then protects
+    against other processes. Locks are released in reverse order.
+    """
+
+    def __init__(self, thread_lock: threading.Lock, file_lock: Optional[FileLock]):
+        self._thread_lock = thread_lock
+        self._file_lock = file_lock
+
+    def __enter__(self) -> "_DoubleLock":
+        self._thread_lock.acquire()
+        if self._file_lock is not None:
+            try:
+                self._file_lock.acquire()
+            except FileLockTimeout as e:
+                self._thread_lock.release()
+                raise BlockchainError(
+                    "Timed out waiting for the blockchain ledger lock; "
+                    "another process may be holding it"
+                ) from e
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._file_lock is not None:
+            self._file_lock.release()
+        self._thread_lock.release()
 
 
 class Block:
@@ -18,7 +62,8 @@ class Block:
         index: int,
         timestamp: float,
         data: Dict[str, Any],
-        previous_hash: str
+        previous_hash: str,
+        block_hash: Optional[str] = None,
     ):
         """
         Initialize a block.
@@ -28,12 +73,18 @@ class Block:
             timestamp: Creation timestamp
             data: Block payload
             previous_hash: Hash of previous block
+            block_hash: Previously-stored hash to preserve (e.g. when loading
+                a block from disk). When omitted, the hash is freshly
+                calculated, as happens when a brand new block is created.
         """
         self.index = index
         self.timestamp = timestamp
         self.data = data
         self.previous_hash = previous_hash
-        self.hash = self.calculate_hash()
+        # Preserve a stored hash rather than recomputing it so that
+        # tampering with the stored hash can actually be detected by
+        # comparing it against calculate_hash() during validation.
+        self.hash = block_hash if block_hash is not None else self.calculate_hash()
 
     def calculate_hash(self) -> str:
         """
@@ -63,7 +114,17 @@ class Block:
 
 
 class Blockchain:
-    """Simple blockchain for metadata persistence."""
+    """Simple blockchain for metadata persistence.
+
+    Locking strategy: a per-ledger :class:`filelock.FileLock` (backed by
+    ``msvcrt`` locking on Windows and ``fcntl`` flock on POSIX) guards every
+    read-modify-write cycle against other *processes*, while an in-process
+    :class:`threading.Lock` guards against other *threads* of this same
+    process racing on the same ``Blockchain`` instance or on separate
+    instances pointed at the same file. Both locks are advisory: a process
+    that writes to the ledger file without going through this class bypasses
+    the protection entirely.
+    """
 
     def __init__(self, save_path: Optional[str | Path] = None):
         """
@@ -72,25 +133,57 @@ class Blockchain:
         Args:
             save_path: Optional file path for persistence.
                       If None, chain exists in memory only.
+
+        Raises:
+            BlockchainError: If an existing ledger file is corrupted,
+                malformed, or fails integrity validation. The corrupted
+                file is left untouched for investigation; a fresh chain is
+                never silently created over it.
         """
         self.save_path = Path(save_path) if save_path else None
         self.chain: list[Block] = []
+        self._thread_lock = threading.Lock()
+        self._file_lock = (
+            FileLock(str(self.save_path) + ".lock", timeout=_LOCK_TIMEOUT_SECONDS)
+            if self.save_path
+            else None
+        )
 
-        # Load existing chain or create genesis block
-        if self.save_path and self.save_path.exists():
-            try:
+        if self.save_path is None:
+            self._append_block({"message": "Genesis Block"})
+            return
+
+        with self._locked():
+            if self.save_path.exists():
                 self.load()
                 logger.info(f"Loaded blockchain from {self.save_path}")
-            except Exception as e:
-                logger.error(f"Failed to load blockchain: {e}")
-                self.chain = []
-                self.create_block({"message": "Genesis Block"})
-        else:
-            self.create_block({"message": "Genesis Block"})
+            else:
+                self._append_block({"message": "Genesis Block"})
+                self.save()
+
+    def _locked(self):
+        """Context manager serializing access across threads and processes."""
+        return _DoubleLock(self._thread_lock, self._file_lock)
+
+    def _append_block(self, data: Dict[str, Any]) -> Block:
+        """Create a new block on top of the current in-memory chain."""
+        index = len(self.chain)
+        timestamp = time.time()
+        previous_hash = self.chain[-1].hash if self.chain else "0"
+
+        block = Block(index, timestamp, data, previous_hash)
+        self.chain.append(block)
+        logger.debug(f"Created block {index} with hash {block.hash}")
+        return block
 
     def create_block(self, data: Dict[str, Any]) -> Block:
         """
         Create and add new block to chain.
+
+        If the chain is persisted to disk, the latest persisted state is
+        reloaded while holding the ledger lock so that updates made by other
+        threads/processes are not lost, the new block is appended, and the
+        result is atomically saved before the lock is released.
 
         Args:
             data: Block data/payload
@@ -98,80 +191,200 @@ class Blockchain:
         Returns:
             Created block
         """
-        index = len(self.chain)
-        timestamp = time.time()
-        previous_hash = self.chain[-1].hash if self.chain else "0"
+        if self.save_path is None:
+            return self._append_block(data)
 
-        block = Block(index, timestamp, data, previous_hash)
-        self.chain.append(block)
-
-        # Persist if save_path configured
-        if self.save_path:
+        with self._locked():
+            if self.save_path.exists():
+                self.load()
+            block = self._append_block(data)
             self.save()
-
-        logger.debug(f"Created block {index} with hash {block.hash}")
-        return block
+            return block
 
     def save(self) -> None:
-        """Save blockchain to file."""
+        """Atomically save the blockchain to file.
+
+        The chain is serialized to a temporary file in the same directory
+        as the ledger (so the final rename is on the same filesystem),
+        flushed and fsynced, then swapped into place with ``os.replace`` so
+        readers never observe a partially-written ledger. The temporary
+        file is removed if anything goes wrong before the swap.
+        """
         if not self.save_path:
             return
 
+        self.save_path.parent.mkdir(exist_ok=True, parents=True)
+        blocks_data = [b.to_dict() for b in self.chain]
+
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.save_path.parent),
+            prefix=f".{self.save_path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
         try:
-            self.save_path.parent.mkdir(exist_ok=True, parents=True)
-            with open(self.save_path, "w", encoding="utf-8") as f:
-                blocks_data = [b.to_dict() for b in self.chain]
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
                 json.dump(blocks_data, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.save_path)
             logger.debug(f"Saved blockchain to {self.save_path}")
         except Exception as e:
             logger.error(f"Failed to save blockchain: {e}")
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
+        finally:
+            # In case os.replace already consumed tmp_path, this is a no-op.
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _block_from_dict(block_dict: Any, position: int) -> Block:
+        """Reconstruct a Block from its serialized form, preserving its hash.
+
+        Raises:
+            BlockchainError: If the entry is missing fields or has fields of
+                the wrong type.
+        """
+        if not isinstance(block_dict, dict):
+            raise BlockchainError(
+                f"Ledger entry at position {position} is not a JSON object"
+            )
+
+        missing = [f for f in _REQUIRED_BLOCK_FIELDS if f not in block_dict]
+        if missing:
+            raise BlockchainError(
+                f"Ledger entry at position {position} is missing required "
+                f"field(s): {', '.join(missing)}"
+            )
+
+        index = block_dict["index"]
+        timestamp = block_dict["timestamp"]
+        data = block_dict["data"]
+        previous_hash = block_dict["previous_hash"]
+        stored_hash = block_dict["hash"]
+
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise BlockchainError(
+                f"Ledger entry at position {position} has a non-integer index"
+            )
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+            raise BlockchainError(
+                f"Ledger entry at position {position} has a non-numeric timestamp"
+            )
+        if not isinstance(previous_hash, str) or not previous_hash:
+            raise BlockchainError(
+                f"Ledger entry at position {position} has an invalid previous_hash"
+            )
+        if not isinstance(stored_hash, str) or len(stored_hash) != 64:
+            raise BlockchainError(
+                f"Ledger entry at position {position} has a missing or "
+                f"malformed hash"
+            )
+
+        return Block(index, float(timestamp), data, previous_hash, block_hash=stored_hash)
 
     def load(self) -> None:
-        """Load blockchain from file."""
+        """Load blockchain from file.
+
+        Raises:
+            BlockchainError: If the file cannot be parsed as JSON, does not
+                contain a valid ledger structure, or fails chain integrity
+                validation (tampered hash, broken links, bad genesis, etc).
+                The on-disk file is never modified or replaced by this
+                method.
+        """
         if not self.save_path or not self.save_path.exists():
             return
 
         try:
             with open(self.save_path, "r", encoding="utf-8") as f:
-                blocks_data = json.load(f)
+                raw = f.read()
+        except OSError as e:
+            raise BlockchainError(f"Unable to read ledger file {self.save_path}: {e}") from e
 
-            self.chain = []
-            for block_dict in blocks_data:
-                block = Block(
-                    block_dict["index"],
-                    block_dict["timestamp"],
-                    block_dict["data"],
-                    block_dict["previous_hash"]
-                )
-                self.chain.append(block)
+        try:
+            blocks_data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise BlockchainError(
+                f"Ledger file {self.save_path} contains malformed JSON: {e}"
+            ) from e
 
-            logger.debug(f"Loaded {len(self.chain)} blocks from {self.save_path}")
-        except Exception as e:
-            logger.error(f"Failed to load blockchain: {e}")
-            raise
+        if not isinstance(blocks_data, list) or not blocks_data:
+            raise BlockchainError(
+                f"Ledger file {self.save_path} does not contain a valid blockchain structure"
+            )
+
+        chain = [
+            self._block_from_dict(block_dict, position)
+            for position, block_dict in enumerate(blocks_data)
+        ]
+
+        error = self._check_chain(chain)
+        if error:
+            raise BlockchainError(
+                f"Ledger file {self.save_path} failed integrity validation: {error}"
+            )
+
+        self.chain = chain
+        logger.debug(f"Loaded {len(self.chain)} blocks from {self.save_path}")
+
+    @staticmethod
+    def _check_chain(chain: "list[Block]") -> Optional[str]:
+        """Check chain integrity, returning a description of the first problem found, or None."""
+        if not chain:
+            return "chain is empty"
+
+        genesis = chain[0]
+        if genesis.index != 0:
+            return "genesis block has an invalid index"
+        if genesis.previous_hash != "0":
+            return "genesis block has an invalid previous_hash"
+        if not isinstance(genesis.data, dict):
+            return "genesis block data has an invalid structure"
+        if genesis.hash != genesis.calculate_hash():
+            return "genesis block hash does not match its contents (possible tampering)"
+
+        for i in range(1, len(chain)):
+            current_block = chain[i]
+            previous_block = chain[i - 1]
+
+            if current_block.index != i:
+                return f"block {i} has an unexpected index ({current_block.index})"
+
+            if not isinstance(current_block.timestamp, (int, float)):
+                return f"block {i} has a non-numeric timestamp"
+
+            if current_block.previous_hash != previous_block.hash:
+                return f"block {i} previous_hash does not match block {i - 1}'s hash"
+
+            if current_block.hash != current_block.calculate_hash():
+                return f"block {i} hash does not match its contents (possible tampering)"
+
+        return None
 
     def is_valid(self) -> bool:
         """
         Validate blockchain integrity.
 
+        Checks that the chain is non-empty, the genesis block is well
+        formed, every block has the expected sequential index, every
+        block's stored hash matches its recalculated hash, and every
+        block's previous_hash matches the preceding block's stored hash.
+
         Returns:
             True if chain is valid, False otherwise
         """
-        for i in range(1, len(self.chain)):
-            current_block = self.chain[i]
-            previous_block = self.chain[i - 1]
-
-            # Verify chain links
-            if current_block.previous_hash != previous_block.hash:
-                logger.warning(f"Invalid link at block {i}")
-                return False
-
-            # Verify block hash
-            if current_block.hash != current_block.calculate_hash():
-                logger.warning(f"Invalid hash at block {i}")
-                return False
-
+        error = self._check_chain(self.chain)
+        if error:
+            logger.warning(f"Blockchain validation failed: {error}")
+            return False
         return True
 
     def get_block_by_ipfs_hash(self, ipfs_hash: str) -> Optional[Block]:
