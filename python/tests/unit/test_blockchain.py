@@ -4,6 +4,7 @@ import pytest
 import json
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from filelock import Timeout as FileLockTimeout
@@ -301,15 +302,31 @@ class TestBlockchainFailureHandling:
         assert save_path.read_text(encoding="utf-8") == "totally not json"
 
     def test_corrupted_ledger_not_replaced_with_fresh_genesis(self, tmp_path):
-        """Construction must raise, not fall back to a brand-new genesis chain."""
+        """Construction must raise, not fall back to a brand-new genesis chain.
+
+        Checks this from the outside (reachable assertions, not an assert
+        placed after a line that already raised): the on-disk bytes must
+        never become parseable as a fresh single-genesis-block chain, and
+        a second, independent construction attempt must fail exactly the
+        same way — proving the first failed attempt had no side effect
+        that could let a later load silently "heal" into a new genesis.
+        """
         save_path = tmp_path / "blockchain.json"
         save_path.write_text("totally not json", encoding="utf-8")
 
         with pytest.raises(BlockchainError):
-            bc = Blockchain(save_path=save_path)
-            # Should never reach here, but guard against a silently-created
-            # fresh single-genesis-block chain if the exception were swallowed.
-            assert len(bc.chain) != 1
+            Blockchain(save_path=save_path)
+
+        # The file must not have been replaced with a fresh genesis chain.
+        on_disk = save_path.read_text(encoding="utf-8")
+        assert on_disk == "totally not json"
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(on_disk)
+
+        # A second, independent attempt must fail identically, proving the
+        # first failure left no genesis-chain artifact behind to load.
+        with pytest.raises(BlockchainError):
+            Blockchain(save_path=save_path)
 
     def test_temp_files_cleaned_up_after_save(self, tmp_path):
         """No stray .tmp files should remain in the ledger directory after saving."""
@@ -404,10 +421,14 @@ class TestBlockchainConcurrency:
         Blockchain(save_path=save_path)
 
         num_instances = 6
+        errors = []
 
         def worker(n):
-            bc = Blockchain(save_path=save_path)
-            bc.create_block({"instance": n})
+            try:
+                bc = Blockchain(save_path=save_path)
+                bc.create_block({"instance": n})
+            except Exception as e:  # pragma: no cover - surfaced via errors list
+                errors.append(e)
 
         threads = [threading.Thread(target=worker, args=(n,)) for n in range(num_instances)]
         for t in threads:
@@ -415,6 +436,7 @@ class TestBlockchainConcurrency:
         for t in threads:
             t.join()
 
+        assert errors == []
         final = Blockchain(save_path=save_path)
         assert len(final.chain) == 1 + num_instances
         assert final.is_valid()
@@ -604,11 +626,15 @@ class TestBlockchainPublicSaveLocking:
         Blockchain(save_path=save_path)  # establish genesis
 
         num_instances = 6
+        errors = []
 
         def worker(n):
-            bc = Blockchain(save_path=save_path)
-            bc.create_block({"instance": n})
-            bc.save()  # redundant explicit save exercising the public API directly
+            try:
+                bc = Blockchain(save_path=save_path)
+                bc.create_block({"instance": n})
+                bc.save()  # redundant explicit save exercising the public API directly
+            except Exception as e:  # pragma: no cover - surfaced via errors list
+                errors.append(e)
 
         threads = [threading.Thread(target=worker, args=(n,)) for n in range(num_instances)]
         for t in threads:
@@ -616,9 +642,141 @@ class TestBlockchainPublicSaveLocking:
         for t in threads:
             t.join()
 
+        assert errors == []
         final = Blockchain(save_path=save_path)
         assert len(final.chain) == 1 + num_instances
         assert final.is_valid()
+
+    def test_save_does_not_erase_block_committed_by_another_instance(self, tmp_path):
+        """Deterministic (no threads) reproduction of the lost-update defect.
+
+        Instance A and instance B both load the same ledger (genesis
+        only). B independently commits a real block via create_block(),
+        which persists immediately. A is now "stale" (still only knows
+        about genesis) and calls save() directly. Before the fix, save()
+        wrote A's stale in-memory chain straight to disk with no reload,
+        silently erasing B's committed block. After the fix, save()
+        reloads the latest persisted state under the lock before
+        persisting, so B's block must survive.
+        """
+        save_path = tmp_path / "blockchain.json"
+        bc_a = Blockchain(save_path=save_path)
+        bc_b = Blockchain(save_path=save_path)
+
+        bc_b.create_block({"source": "b"})
+
+        bc_a.save()  # A is stale; must not erase B's already-committed block
+
+        final = Blockchain(save_path=save_path)
+        assert final.is_valid()
+        assert len(final.chain) == 2  # genesis + B's block
+        assert final.chain[1].data == {"source": "b"}
+
+    def test_save_does_not_erase_block_committed_after_event_signal(self, tmp_path):
+        """Same invariant as above, but B's commit runs on a background
+        thread, sequenced deterministically with a threading.Event rather
+        than relying on random scheduling: A's save() is only issued once
+        B's create_block() has fully completed and released the lock.
+        """
+        save_path = tmp_path / "blockchain.json"
+        bc_a = Blockchain(save_path=save_path)
+        bc_b = Blockchain(save_path=save_path)
+
+        b_committed = threading.Event()
+
+        def b_worker():
+            bc_b.create_block({"source": "b"})
+            b_committed.set()
+
+        t_b = threading.Thread(target=b_worker)
+        t_b.start()
+        assert b_committed.wait(timeout=5)
+        t_b.join(timeout=5)
+
+        bc_a.save()
+
+        final = Blockchain(save_path=save_path)
+        assert final.is_valid()
+        assert len(final.chain) == 2
+        assert final.chain[1].data == {"source": "b"}
+
+    def test_simultaneous_save_and_create_block_from_different_instances(self, tmp_path):
+        """A Barrier forces save() (instance A) and create_block() (instance
+        B) to begin contending for the lock at the same instant, from two
+        independent instances, regardless of which one the OS scheduler
+        lets through first. Neither committed block may be lost either way.
+        """
+        save_path = tmp_path / "blockchain.json"
+        bc_a = Blockchain(save_path=save_path)
+        bc_b = Blockchain(save_path=save_path)
+        bc_a.create_block({"seed": "a0"})  # a block both instances should end up reflecting
+
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def a_save():
+            barrier.wait(timeout=5)
+            try:
+                bc_a.save()
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        def b_create():
+            barrier.wait(timeout=5)
+            try:
+                bc_b.create_block({"source": "b"})
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        t1 = threading.Thread(target=a_save)
+        t2 = threading.Thread(target=b_create)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        assert errors == []
+        final = Blockchain(save_path=save_path)
+        assert final.is_valid()
+        assert len(final.chain) == 3  # genesis + a0 + b
+
+    def test_save_does_not_preserve_unsupported_local_only_mutation(self, tmp_path):
+        """Documents and tests the explicit, deliberate trade-off:
+        directly mutating self.chain (bypassing create_block(), which is
+        the only supported way to commit a durable block) is NOT
+        guaranteed to survive a subsequent save() once the ledger exists
+        on disk — save() reloads the latest persisted state first, so an
+        unsupported local-only addition is superseded rather than
+        persisted. This is intentional: silently discarding an
+        unsupported, never-committed local edit is preferable to
+        silently erasing another instance's already-committed block.
+        """
+        save_path = tmp_path / "blockchain.json"
+        bc_a = Blockchain(save_path=save_path)
+        bc_b = Blockchain(save_path=save_path)
+
+        # B commits a real, supported block.
+        bc_b.create_block({"source": "b"})
+
+        # A makes an unsupported local-only mutation, bypassing create_block().
+        local_only_block = Block(
+            len(bc_a.chain),
+            time.time(),
+            {"source": "a-local-only-unsupported"},
+            bc_a.chain[-1].hash,
+        )
+        bc_a.chain.append(local_only_block)
+
+        bc_a.save()
+
+        final = Blockchain(save_path=save_path)
+        assert final.is_valid()
+        # B's committed block survived.
+        assert any(b.data.get("source") == "b" for b in final.chain)
+        # A's unsupported local-only mutation was not persisted.
+        assert not any(
+            b.data.get("source") == "a-local-only-unsupported" for b in final.chain
+        )
 
     def test_no_partial_reads_during_concurrent_saves(self, tmp_path):
         """A concurrent, unsynchronized reader never observes corrupt/partial JSON.

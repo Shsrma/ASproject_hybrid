@@ -6,6 +6,193 @@
 
 ---
 
+## Addendum 2 — Lost-Update Fix in `save()` (post-review, commit `d92986d`)
+
+A second independent review of commit `d92986d` found a **reproducible
+data-loss bug**: the public `save()` method acquired the lock but never
+reloaded the latest persisted chain before writing, so a "stale"
+`Blockchain` instance calling `save()` could silently overwrite — and
+erase — blocks that another instance had already committed via
+`create_block()`. This was confirmed live: running the focused suite
+repeatedly surfaced `test_independent_instances_save_and_create_no_lost_updates`
+failing intermittently (`assert 6 == 7`, a genuinely lost block), roughly
+1-in-5 to 1-in-8 runs.
+
+### Root cause
+
+```python
+# before (buggy)
+def save(self) -> None:
+    if not self.save_path:
+        return
+    with self._locked():
+        self._save_unlocked()          # writes self.chain as-is, no reload
+```
+`create_block()` already did the right thing (reload under lock, then
+append, then save); `save()` did not mirror that pattern, so it was the
+one gap in an otherwise-correct locking design.
+
+### Fix and exact `save()` semantics after the fix
+
+```python
+def save(self) -> None:
+    if not self.save_path:
+        return
+    with self._locked():
+        if self.save_path.exists():
+            self.load()                 # reload latest persisted state first
+        self._save_unlocked()
+```
+
+**Before deciding this**, the original public API and its callers were
+checked: `files.py`, `app.py`, and `health.py` never call `.save()`
+directly — only `create_block()`, which already persists each block
+atomically as part of creating it. So there is no existing caller relying
+on "`save()` persists arbitrary unsaved local edits to `self.chain`."
+
+**Resulting, explicitly documented contract:**
+- If the ledger exists on disk, `save()` reloads the latest valid,
+  persisted chain under the lock, and that reloaded chain — not whatever
+  this instance had in memory — is what gets (re-)persisted.
+- `save()` can therefore never erase a block another instance has already
+  committed via `create_block()`, regardless of how stale the calling
+  instance's in-memory view is.
+- `create_block()` is the only supported way to add a new, durable block;
+  calling `save()` afterward is redundant but harmless.
+- **Trade-off, stated plainly:** `save()` is *not* a general "persist
+  whatever I mutated `self.chain` to" API. A local-only mutation made by
+  reaching into `self.chain` directly (bypassing `create_block()`) is
+  **not guaranteed to survive** a call to `save()` once the ledger exists
+  on disk — it is superseded by the freshly reloaded, already-committed
+  state. This was a deliberate choice: silently discarding an
+  unsupported, never-persisted local edit is strictly safer than silently
+  erasing another instance's already-committed, durable block, and no
+  merge algorithm was introduced (which could duplicate blocks or break
+  hash linkage) to try to reconcile the two.
+
+### Files changed in this pass
+
+- `python/blocksharecloud/core/blockchain.py` — the `save()` fix above
+  (+documentation of the new contract in its docstring). No other method
+  changed.
+- `python/tests/unit/test_blockchain.py`:
+  - **4 new deterministic regression tests** in `TestBlockchainPublicSaveLocking`:
+    - `test_save_does_not_erase_block_committed_by_another_instance` —
+      fully deterministic, **no threads at all**: instance A and B load
+      the same ledger, B commits a block via `create_block()`, A (now
+      stale) calls `save()`; asserts B's block survives. This is the
+      most direct, 100%-reproducible reproduction of the original bug.
+    - `test_save_does_not_erase_block_committed_after_event_signal` —
+      same invariant, but B's commit runs on a background thread
+      sequenced with a `threading.Event` (not random scheduling): A's
+      `save()` only fires after B's `create_block()` has fully completed.
+    - `test_simultaneous_save_and_create_block_from_different_instances` —
+      uses a `threading.Barrier(2)` to force `save()` (instance A) and
+      `create_block()` (instance B) to begin contending for the lock at
+      the same instant, regardless of which the OS scheduler lets
+      through first; asserts no block is lost either way.
+    - `test_save_does_not_preserve_unsupported_local_only_mutation` —
+      explicitly tests and documents the stated trade-off: a block
+      appended directly to `self.chain` (bypassing `create_block()`) does
+      not survive a subsequent `save()` once another instance's real,
+      committed block exists on disk.
+  - **Verified these tests actually catch the bug**: temporarily reverted
+    the `save()` fix in a scratch copy and re-ran the 3 concurrency-flavored
+    new tests — all 3 failed immediately and deterministically (100% of
+    the time, not intermittently) against the unfixed code, with clear
+    `assert N == N+1` lost-block failures. The fix was then restored and
+    verified intact before any further work.
+  - **Minor finding fixes** (from the prior review):
+    - `test_corrupted_ledger_not_replaced_with_fresh_genesis` — removed
+      the unreachable `assert` that sat after a line that already raises
+      (dead code). Replaced with reachable checks: the on-disk bytes are
+      still the original corrupted content (not JSON-parseable, not a
+      fresh genesis chain), and a second independent construction attempt
+      fails identically, proving the first failure had no side effect.
+    - `test_multiple_instances_same_file` / `test_independent_instances_save_and_create_no_lost_updates` —
+      both workers now wrap their body in `try/except` and append to an
+      `errors` list asserted empty, so a worker-thread exception is
+      reported as a test failure rather than only a pytest
+      "unraisable exception" warning.
+- `python/requirements.txt` — unchanged (still just `filelock==3.13.1`).
+- No other files touched. **Nothing committed or pushed** in this pass.
+
+### Verification
+
+**1. Focused blockchain tests (single run):**
+```
+cd python && venv/Scripts/python -m pytest tests/unit/test_blockchain.py \
+    tests/integration/test_blockchain_integration.py --no-cov -q
+```
+Result: **57 passed, 0 failed** (53 → 57; 4 new regression tests, 0 removed).
+
+**2. Focused suite, 20 consecutive runs** (the specific bar this pass was
+held to, after "3 runs clean" previously proved insufficient to catch a
+~20%-per-run race):
+```bash
+for i in $(seq 1 20); do
+  venv/Scripts/python -m pytest tests/unit/test_blockchain.py \
+      tests/integration/test_blockchain_integration.py --no-cov -q
+done
+```
+Result: **20/20 runs passed, 57/57 tests each run, 0 failures across all
+20 runs** (run times ranged ~6.1s–10.2s). Verified directly against the
+raw captured output: `grep -ic "failed"` → **0**, `grep -ic "error"` → **0**,
+`grep -c "57 passed"` → **40** (2 occurrences per run × 20 runs, consistent
+with every single run reporting exactly `57 passed`). An initial counting
+script of mine mis-parsed pytest's `=`-padded summary line and
+mis-reported `fail=20`; this was a bug in my own bash script's string
+matching, not a real test failure — corrected by grepping the raw output
+directly, which shows zero `FAILED`/`ERROR` lines anywhere across all 20
+runs.
+
+**3. Full Python unit + integration suite:**
+```
+cd python && venv/Scripts/python -m pytest tests/unit tests/integration --no-cov -q
+```
+Result: **93 passed, 8 failed** (89 → 93, reflecting the 4 new tests). The
+same **8 pre-existing, out-of-scope failures** as every prior pass,
+unchanged: `test_ipfs_client.py` (3), `test_validators.py` (1),
+`test_file_upload_download.py` (4) — IPFS client error handling, IPFS hash
+validation, upload/download routes. Not touched, not claimed fixed.
+
+**4. Flake8 on all changed files:**
+```
+venv/Scripts/python -m flake8 blocksharecloud/core/blockchain.py \
+    tests/unit/test_blockchain.py tests/integration/test_blockchain_integration.py \
+    --max-line-length=100
+```
+Result: **0 violations, exit 0.**
+
+**5. `git diff --check`:** no output, exit 0 — no whitespace errors.
+
+### Remaining limitations (this pass)
+
+- **Unverified on Linux.** All testing in this pass (and every prior
+  pass) ran on Windows (`platform win32`, Python 3.12.10). The
+  `filelock` Unix backend uses `fcntl.flock()` specifically (not
+  `fcntl.lockf`/POSIX record locks), which — per the Linux `flock(2)` man
+  page — correctly contends even across different file descriptors
+  within the *same process*, unlike POSIX record locks' well-known
+  same-process-never-blocks gotcha. This was confirmed by reading
+  `filelock`'s `_unix.py` source directly, not by execution, since no
+  POSIX environment was available here. The production deployment
+  target is very likely Linux (Docker); running this exact test suite
+  there before merge is recommended, even though the locking design
+  should be correct per the documented flock() semantics.
+- The `save()` fix makes an extra `load()` call (re-reads and
+  re-validates the file from disk) on every `save()` invocation when the
+  ledger exists. Given `save()` has no current production caller and
+  `create_block()`'s own internal `_save_unlocked()` path is unaffected
+  (it doesn't call the now-slightly-heavier public `save()`), this has no
+  measurable performance impact on the existing code paths.
+- The previously-flagged POSIX-only `_fsync_parent_directory()` directory
+  fsync and the Windows-only `_replace_with_retry()` backoff path remain
+  individually untested on their "other" platform in this environment, as
+  noted in the prior addendum — unchanged by this pass.
+
+---
+
 ## Addendum — Final Corrections & Validation Pass (post-review)
 
 An independent code review of the initial Milestone 1 implementation

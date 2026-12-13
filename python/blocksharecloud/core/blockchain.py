@@ -225,10 +225,36 @@ class Blockchain:
         callers that already hold the lock (``__init__``, ``create_block``)
         use :meth:`_save_unlocked` instead to avoid re-acquiring a lock
         that is already held.
+
+        Semantics (important): if the ledger already exists on disk,
+        ``save()`` first reloads the latest persisted, validated chain
+        under the lock — exactly like :meth:`create_block` does before
+        appending — and that reloaded chain, not whatever this instance
+        happened to be holding in memory, is what gets (re-)persisted.
+
+        This means ``save()`` can never erase a block that another
+        ``Blockchain`` instance (another thread or process) has already
+        committed via :meth:`create_block`, even if this instance is
+        "stale" relative to the ledger. The only supported way to add a
+        new, durable block is :meth:`create_block`, which already
+        persists atomically under this same lock as part of creating the
+        block — calling ``save()`` afterward is redundant but harmless.
+
+        Consequently, ``save()`` is **not** a general-purpose "persist
+        whatever local in-memory edits I made to ``self.chain``" API: any
+        local-only mutation made by reaching into ``self.chain`` directly
+        (bypassing ``create_block``) is not guaranteed to survive a call
+        to ``save()`` once the ledger exists on disk — it will be
+        superseded by the freshly reloaded, already-committed state. This
+        trade-off is deliberate: silently discarding an unsupported,
+        never-persisted local mutation is preferable to silently erasing
+        another instance's already-committed, durable block.
         """
         if not self.save_path:
             return
         with self._locked():
+            if self.save_path.exists():
+                self.load()
             self._save_unlocked()
 
     def _save_unlocked(self) -> None:
