@@ -7,7 +7,7 @@ This guide walks you through deploying BlockShareCloud to Vercel, a serverless p
 - [Vercel CLI](https://vercel.com/docs/cli) installed
 - Vercel account (free tier available)
 - IPFS node running (local or Pinata/Infura)
-- Java 11+ for microservice (optional for Vercel)
+- Java 25+ for microservice (optional for Vercel)
 
 ## Quick Start
 

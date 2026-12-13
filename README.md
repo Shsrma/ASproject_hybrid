@@ -202,7 +202,7 @@ docker run -d -p 5001:5001 -p 8080:8080 ipfs/go-ipfs:latest
 ### Prerequisites
 
 - **Python**: 3.9+ (3.11 recommended)
-- **Java**: JDK 11+
+- **Java**: JDK 25+
 - **Maven**: 3.6+ (for Java build)
 - **Docker**: 20.10+ (optional, for containerized deployment)
 - **IPFS**: Latest (or use Docker image)

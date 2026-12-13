@@ -51,6 +51,3 @@ public class TranslationHandler implements HttpHandler {
         return params;
     }
 }
-        return params;
-    }
-}

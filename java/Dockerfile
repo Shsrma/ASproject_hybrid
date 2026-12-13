@@ -1,13 +1,13 @@
-FROM maven:3.9-eclipse-temurin-11 AS builder
+FROM maven:3.9-eclipse-temurin-25 AS builder
 
 WORKDIR /app
-COPY java/ .
+COPY . .
 
 # Build the application
 RUN mvn clean package -DskipTests
 
 # Runtime stage
-FROM eclipse-temurin:11-jre-slim
+FROM eclipse-temurin:25-jre-slim
 
 WORKDIR /app
 
