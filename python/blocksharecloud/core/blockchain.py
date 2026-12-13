@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -46,12 +47,23 @@ class _DoubleLock:
                     "Timed out waiting for the blockchain ledger lock; "
                     "another process may be holding it"
                 ) from e
+            except BaseException:
+                # Any other failure acquiring the file lock (e.g. OSError
+                # from the underlying platform primitive) must not leave
+                # this thread holding the thread lock forever.
+                self._thread_lock.release()
+                raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        if self._file_lock is not None:
-            self._file_lock.release()
-        self._thread_lock.release()
+        try:
+            if self._file_lock is not None:
+                self._file_lock.release()
+        finally:
+            # The thread lock must always be released, even if releasing
+            # the file lock itself raised, so a thread can never be left
+            # permanently blocked after a lock failure.
+            self._thread_lock.release()
 
 
 class Block:
@@ -143,15 +155,18 @@ class Blockchain:
         self.save_path = Path(save_path) if save_path else None
         self.chain: list[Block] = []
         self._thread_lock = threading.Lock()
-        self._file_lock = (
-            FileLock(str(self.save_path) + ".lock", timeout=_LOCK_TIMEOUT_SECONDS)
-            if self.save_path
-            else None
-        )
 
         if self.save_path is None:
+            self._file_lock = None
             self._append_block({"message": "Genesis Block"})
             return
+
+        # The ledger's parent directory must exist before the file lock is
+        # constructed/acquired: FileLock (and a from-scratch save) both
+        # need the directory to already be there, and creating it is not
+        # itself something that needs to happen under the lock.
+        self.save_path.parent.mkdir(exist_ok=True, parents=True)
+        self._file_lock = FileLock(str(self.save_path) + ".lock", timeout=_LOCK_TIMEOUT_SECONDS)
 
         with self._locked():
             if self.save_path.exists():
@@ -159,7 +174,7 @@ class Blockchain:
                 logger.info(f"Loaded blockchain from {self.save_path}")
             else:
                 self._append_block({"message": "Genesis Block"})
-                self.save()
+                self._save_unlocked()
 
     def _locked(self):
         """Context manager serializing access across threads and processes."""
@@ -198,17 +213,34 @@ class Blockchain:
             if self.save_path.exists():
                 self.load()
             block = self._append_block(data)
-            self.save()
+            self._save_unlocked()
             return block
 
     def save(self) -> None:
-        """Atomically save the blockchain to file.
+        """Atomically save the blockchain to file, under the ledger lock.
 
+        This is the public entry point and acquires the same thread/file
+        lock used by :meth:`create_block`, so a caller invoking ``save()``
+        directly cannot bypass the synchronization guarantees. Internal
+        callers that already hold the lock (``__init__``, ``create_block``)
+        use :meth:`_save_unlocked` instead to avoid re-acquiring a lock
+        that is already held.
+        """
+        if not self.save_path:
+            return
+        with self._locked():
+            self._save_unlocked()
+
+    def _save_unlocked(self) -> None:
+        """Atomically persist the chain without acquiring any lock.
+
+        The caller is responsible for already holding ``self._locked()``.
         The chain is serialized to a temporary file in the same directory
         as the ledger (so the final rename is on the same filesystem),
         flushed and fsynced, then swapped into place with ``os.replace`` so
         readers never observe a partially-written ledger. The temporary
-        file is removed if anything goes wrong before the swap.
+        file is removed if anything goes wrong before the swap, and the
+        original ledger is left untouched by a failed write.
         """
         if not self.save_path:
             return
@@ -227,7 +259,8 @@ class Blockchain:
                 json.dump(blocks_data, f, indent=4)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, self.save_path)
+            self._replace_with_retry(tmp_path, self.save_path)
+            self._fsync_parent_directory(self.save_path.parent)
             logger.debug(f"Saved blockchain to {self.save_path}")
         except Exception as e:
             logger.error(f"Failed to save blockchain: {e}")
@@ -243,6 +276,57 @@ class Blockchain:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    @staticmethod
+    def _replace_with_retry(tmp_path: Path, target_path: Path) -> None:
+        """Atomically replace ``target_path`` with ``tmp_path``, retrying transient Windows errors.
+
+        On Windows, ``os.replace`` can transiently raise ``PermissionError``
+        (WinError 5) if another handle has ``target_path`` open without
+        requesting delete-sharing (e.g. a concurrent reader using the
+        default ``open()`` sharing mode) — the rename itself is still
+        atomic once it succeeds, this is purely about retrying a momentary
+        contention window rather than failing the whole save. A handful of
+        short retries resolves this in practice without masking a genuine,
+        persistent permission problem (which will still raise after the
+        retries are exhausted). This is a no-op extra branch on POSIX,
+        where ``os.replace`` does not have this failure mode.
+        """
+        max_attempts = 10
+        delay_seconds = 0.01
+        max_delay_seconds = 0.25
+        for attempt in range(1, max_attempts + 1):
+            try:
+                os.replace(tmp_path, target_path)
+                return
+            except PermissionError:
+                if sys.platform != "win32" or attempt == max_attempts:
+                    raise
+                time.sleep(delay_seconds)
+                delay_seconds = min(delay_seconds * 2, max_delay_seconds)
+
+    @staticmethod
+    def _fsync_parent_directory(directory: Path) -> None:
+        """Best-effort fsync of a directory so a rename survives a crash.
+
+        ``os.replace`` is atomic on both POSIX and Windows, but on POSIX
+        filesystems the directory entry update itself is not guaranteed to
+        be durable until the directory's file descriptor is fsynced. This
+        is a no-op on Windows (``os.open`` cannot open a directory there,
+        and NTFS metadata journaling makes it unnecessary), and any
+        failure here is logged and swallowed since it does not affect
+        correctness of the already-atomic replace, only crash durability.
+        """
+        if sys.platform == "win32":
+            return
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as e:
+            logger.debug(f"Could not fsync directory {directory}: {e}")
 
     @staticmethod
     def _block_from_dict(block_dict: Any, position: int) -> Block:

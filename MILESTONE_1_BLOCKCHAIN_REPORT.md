@@ -4,6 +4,251 @@
 **Branch:** `main` (no branching, no history rewrite).
 **Baseline commit:** `180579c`.
 
+---
+
+## Addendum — Final Corrections & Validation Pass (post-review)
+
+An independent code review of the initial Milestone 1 implementation
+identified two issues and two hardening opportunities. This addendum
+covers that follow-up correction pass. **Nothing below was committed or
+pushed** — it is a working-tree change pending review, on top of the
+already-committed Milestone 1 work (HEAD `02fa0b2` at the start of this
+pass).
+
+### A1. Issues fixed
+
+1. **Parent directory created after the file lock was constructed.**
+   `Blockchain.__init__` built `FileLock(str(self.save_path) + ".lock", ...)`
+   and entered `self._locked()` before anything ensured
+   `self.save_path.parent` existed (directory creation only happened
+   inside the old `save()`, i.e. *after* the lock was already acquired).
+   For a ledger path nested in a directory that doesn't exist yet,
+   `FileLock`'s own lock-file creation could fail. **Fix:** the parent
+   directory is now created (`mkdir(parents=True, exist_ok=True)`)
+   *before* the `FileLock` object is even constructed; the existing
+   fail-closed behavior for corrupted ledgers is unaffected since `mkdir`
+   with `exist_ok=True` is a no-op when the directory (and therefore the
+   corrupted file) already exists.
+2. **Public `save()` did not acquire any lock**, so a caller could call
+   `blockchain.save()` directly and race with `create_block()` on another
+   thread/process, bypassing all synchronization. **Fix:** persistence is
+   now split into `_save_unlocked()` (the original atomic-write body,
+   lock-agnostic) and a public `save()` that wraps it in `self._locked()`.
+   `create_block()` and `__init__` — which already hold the lock — now
+   call `_save_unlocked()` directly instead of the public `save()`, so the
+   lock is never re-entered.
+3. **(Hardening) `_DoubleLock` lock-cleanup gaps.** The original
+   `__enter__` only released the thread lock on `FileLockTimeout`; any
+   *other* exception from `self._file_lock.acquire()` would leave the
+   thread lock held forever. The original `__exit__` released the file
+   lock, then the thread lock, with no protection if the file-lock release
+   itself raised — the thread lock would never be reached. **Fix:**
+   `__enter__` now has a catch-all `except BaseException` that releases
+   the thread lock before re-raising; `__exit__` wraps the file-lock
+   release in `try/finally` so the thread lock is released unconditionally.
+4. **(Hardening) Atomic persistence on Windows.** Stress-testing the new
+   locking changes surfaced a real Windows-specific failure mode:
+   `os.replace()` can transiently raise `PermissionError` (WinError 5)
+   when another handle has the target file open without requesting
+   delete-sharing — which is exactly what Python's default `open()` does,
+   so an uncoordinated reader (one that doesn't go through the
+   `Blockchain` class/lock) can occasionally cause a concurrent writer's
+   replace to fail. **Fix:** `_replace_with_retry()` retries `os.replace`
+   on `PermissionError` with exponential backoff (10ms → 250ms cap, up to
+   10 attempts, ~1.3s total budget) **only on `sys.platform == "win32"`**;
+   on POSIX this failure mode doesn't exist and the retry loop exits on
+   the first attempt. A persistent (non-transient) permission problem
+   still raises after the retries are exhausted — this is not swallowed.
+   Also added `_fsync_parent_directory()` (POSIX-only, no-op on Windows)
+   to fsync the ledger's parent directory after `os.replace`, so the
+   rename's directory-entry update is durable against a crash, not just
+   atomic.
+
+### A2. Files modified in this pass
+
+- `python/blocksharecloud/core/blockchain.py` — items 1–4 above.
+- `python/tests/unit/test_blockchain.py` — added `TestBlockchainNestedDirectory`
+  (3 tests), `TestBlockchainPublicSaveLocking` (5 tests), `TestDoubleLockCleanup`
+  (4 tests). No existing test was removed, skipped, or weakened.
+- `python/tests/integration/test_blockchain_integration.py` — **not
+  modified** in this pass (no change was required here).
+- `python/requirements.txt` — **not modified** in this pass; `filelock==3.13.1`
+  (already present from the prior pass) remains the only non-stdlib
+  dependency used by this module.
+
+### A3. New tests added
+
+**`TestBlockchainNestedDirectory`** (Task 1):
+- `test_nested_directory_created_before_genesis` — a 3-levels-deep,
+  nonexistent directory is created and a genesis block saved into it.
+- `test_nested_directory_reload` — create, extend, and reload a chain at a
+  nested path.
+- `test_nested_directory_corrupted_ledger_untouched` — a corrupted ledger
+  inside an already-existing nested directory still raises
+  `BlockchainError` and is left byte-for-byte untouched.
+
+**`TestBlockchainPublicSaveLocking`** (Task 2):
+- `test_public_save_blocks_while_lock_held` — a thread holding
+  `bc._locked()` provably blocks another thread's call to the *public*
+  `save()` until the lock is released (proves `save()` actually contends
+  on the same lock, not just that it "looks" locked).
+- `test_concurrent_public_saves_no_corruption` — 6 threads each calling
+  public `save()` 10×; reloaded chain is valid and block count matches.
+- `test_concurrent_save_and_create_block` — 3 threads calling
+  `create_block()` and 3 threads calling `save()` concurrently on one
+  instance; no errors, no lost blocks, reloaded chain validates.
+- `test_independent_instances_save_and_create_no_lost_updates` — 6
+  independent `Blockchain` instances (each its own thread) each calling
+  `create_block()` then the public `save()` against the same ledger file;
+  no lost updates.
+- `test_no_partial_reads_during_concurrent_saves` — an unsynchronized
+  reader (bypassing the `Blockchain` class entirely, plain `open()`) reads
+  the raw ledger file in a tight loop while a writer thread creates 20
+  blocks; asserts the reader never observes **corrupt/truncated JSON**
+  (a `PermissionError`, which Windows can raise transiently when a rename
+  is in flight, is treated as an expected, harmless race — not evidence of
+  corruption — since the writer thread itself must still succeed with no
+  errors, which the test separately asserts).
+
+**`TestDoubleLockCleanup`** (Task 3), using lightweight fake lock objects
+(`_ExplodingFileLock`, `_ReleaseExplodingFileLock`) rather than mocking the
+real `FileLock`, so the test exercises `_DoubleLock`'s actual control flow:
+- `test_thread_lock_released_on_filelock_timeout` — existing
+  `FileLockTimeout` → `BlockchainError` conversion still releases the
+  thread lock (regression guard).
+- `test_thread_lock_released_on_unexpected_acquire_error` — an arbitrary
+  `OSError` from `file_lock.acquire()` propagates *and* releases the
+  thread lock (this is the new catch-all branch).
+- `test_thread_lock_released_on_release_error` — a `file_lock.release()`
+  failure propagates *and* the thread lock is still released (this is the
+  new `try/finally` in `__exit__`).
+- `test_no_file_lock_still_releases_thread_lock` — baseline/no-file-lock
+  (in-memory chain) path still behaves correctly.
+
+### A4. Test results (this pass)
+
+**Focused blockchain tests:**
+```
+cd python && venv/Scripts/python -m pytest tests/unit/test_blockchain.py \
+    tests/integration/test_blockchain_integration.py --no-cov -q
+```
+Result: **53 passed, 0 failed** (up from 41 — 12 new tests added, 0 removed).
+
+**Concurrency tests repeated 3× in a row** (full blockchain suite each
+time, to catch flakiness from the locking/retry changes):
+```
+for i in 1 2 3; do venv/Scripts/python -m pytest tests/unit/test_blockchain.py \
+    tests/integration/test_blockchain_integration.py --no-cov -q; done
+```
+Result: **53 passed each run**, all 3 runs — no flakiness.
+
+Additionally, the specific test that first exposed the Windows
+`PermissionError` retry issue
+(`test_no_partial_reads_during_concurrent_saves`) was run **5 additional
+times in isolation** after the `_replace_with_retry` fix: **5/5 passed**,
+with no `PytestUnhandledThreadExceptionWarning` (there had been one before
+the retry-budget was widened from 5 to 10 attempts / 0.25s cap).
+
+The full `TestBlockchainConcurrency` + `TestBlockchainPublicSaveLocking`
++ `TestDoubleLockCleanup` + `TestBlockchainNestedDirectory` groups (15
+tests) were also run 3× in isolation: **15 passed each time**.
+
+**Full Python test suite:**
+```
+cd python && venv/Scripts/python -m pytest tests/unit tests/integration --no-cov -q
+```
+Result: **89 passed, 8 failed** (up from 77 passed in the prior pass — the
+12 new blockchain tests account for the difference). The same **8
+pre-existing, out-of-scope failures** as the original Milestone 1 report
+remain, unchanged, in `test_ipfs_client.py`, `test_validators.py`, and
+`test_file_upload_download.py`. Nothing in this pass touched those files;
+they are not hidden or disguised.
+
+**Flake8 (changed files):**
+```
+venv/Scripts/python -m flake8 blocksharecloud/core/blockchain.py \
+    tests/unit/test_blockchain.py tests/integration/test_blockchain_integration.py \
+    --max-line-length=100
+```
+Result: **0 violations** (an initial run found 5 `E501` long-docstring
+lines in the new tests, which were wrapped to fit; re-run is clean).
+
+**Black:**
+```
+venv/Scripts/python -m black --check --diff blocksharecloud/core/blockchain.py \
+    tests/unit/test_blockchain.py tests/integration/test_blockchain_integration.py
+```
+Result: **still cannot run** in this sandboxed environment — same
+`ImportError: DLL load failed ... An Application Control policy has
+blocked this file` as the original pass. This is an environment
+restriction, not something introduced or fixable by this code change;
+flake8 remains the available/used lint signal.
+
+**Git validation:**
+```
+git status
+git diff --check
+git diff --stat
+```
+- `git status`: on branch `main`, up to date with `origin/main`; working
+  tree shows only `python/blocksharecloud/core/blockchain.py` and
+  `python/tests/unit/test_blockchain.py` modified, nothing staged.
+- `git diff --check`: **no output** (no whitespace errors).
+- `git diff --stat`: `blockchain.py` +110/-16 lines; `test_blockchain.py`
+  +315/-~4 lines (two files changed, 409 insertions(+), 16 deletions(-)
+  total). The diff was reviewed in full; it touches only the two files
+  listed, consistent with the strict scope restriction (no changes to
+  Java, IPFS, Flask routing, Docker, auth, frontend, or other milestone
+  files).
+
+**Nothing was committed or pushed.**
+
+### A5. Backward compatibility (this pass)
+
+- Ledger JSON schema: unchanged.
+- `Block.calculate_hash()`, `Block.to_dict()`: unchanged.
+- `get_block_by_ipfs_hash()`, `is_valid()` (for valid chains): unchanged
+  behavior.
+- Public method signatures: unchanged. `save()` keeps its exact signature
+  and now does strictly more (acquires the lock) rather than less — any
+  existing caller relying on `save()` eventually persisting the chain
+  still gets that, just with the same safety guarantees `create_block()`
+  already had.
+- `filelock==3.13.1` dependency: unchanged, still the only non-stdlib
+  dependency added by this module.
+- The one *intentional* behavioral narrowing: calling `save()` directly
+  now blocks on the same lock `create_block()` uses, rather than writing
+  immediately. This is the explicit goal of Task 2 and could only affect a
+  caller that was relying on `save()` being lock-free — no such caller
+  exists in this codebase (`files.py`, `app.py`, `health.py` never call
+  `save()` directly; they only call `create_block()`).
+
+### A6. Remaining risks / limitations (this pass)
+
+- The Windows `PermissionError`-on-replace retry is a mitigation for a
+  real OS behavior, not a guarantee: under sustained, heavy contention
+  from a process holding the ledger file open continuously (not just
+  briefly, as in the test), the ~1.3s total retry budget could still be
+  exhausted, and `_save_unlocked()` will raise rather than hang
+  indefinitely. This was a deliberate choice (fail visibly) consistent
+  with the existing `FileLock` timeout philosophy.
+- `_fsync_parent_directory()` is best-effort and POSIX-only; on Windows,
+  durability of the directory-entry update after `os.replace` relies on
+  NTFS's own metadata journaling rather than an explicit fsync, since
+  Windows doesn't support opening a directory with `os.open` for this
+  purpose.
+- As before, both locks remain advisory — any reader/writer that bypasses
+  the `Blockchain` class entirely is still not protected, which is exactly
+  what `test_no_partial_reads_during_concurrent_saves` deliberately
+  exercises (and why it tolerates `PermissionError` from such a reader as
+  expected, not as a bug).
+- `black` could not be run in this sandbox for the same pre-existing
+  reason as the original pass; re-running it in a normal developer
+  environment before merge is still recommended if strict Black
+  compliance is enforced by CI.
+
+---
+
 ## 1. Original defects discovered
 
 1. **Stored hash was never preserved.** `Block.__init__` always called

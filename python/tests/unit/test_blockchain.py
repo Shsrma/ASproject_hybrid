@@ -3,9 +3,12 @@
 import pytest
 import json
 import tempfile
+import threading
 from pathlib import Path
 
-from blocksharecloud.core.blockchain import Block, Blockchain
+from filelock import Timeout as FileLockTimeout
+
+from blocksharecloud.core.blockchain import Block, Blockchain, _DoubleLock
 from blocksharecloud.exceptions import BlockchainError
 
 
@@ -363,7 +366,6 @@ class TestBlockchainConcurrency:
 
     def test_multiple_threads_creating_blocks(self, tmp_path):
         """Many threads hammering create_block() on one Blockchain instance lose no updates."""
-        import threading
 
         save_path = tmp_path / "blockchain.json"
         bc = Blockchain(save_path=save_path)
@@ -407,7 +409,6 @@ class TestBlockchainConcurrency:
             bc = Blockchain(save_path=save_path)
             bc.create_block({"instance": n})
 
-        import threading
         threads = [threading.Thread(target=worker, args=(n,)) for n in range(num_instances)]
         for t in threads:
             t.start()
@@ -449,3 +450,311 @@ class TestBlockchainConcurrency:
         final = Blockchain(save_path=save_path)
         assert len(final.chain) == 1 + num_processes
         assert final.is_valid()
+
+
+class TestBlockchainNestedDirectory:
+    """Task 1: parent directory must exist before the file lock is acquired."""
+
+    def test_nested_directory_created_before_genesis(self, tmp_path):
+        """A deeply nested, nonexistent directory must be created and genesis saved."""
+        save_path = tmp_path / "a" / "b" / "c" / "blockchain.json"
+        assert not save_path.parent.exists()
+
+        bc = Blockchain(save_path=save_path)
+
+        assert save_path.parent.exists()
+        assert save_path.exists()
+        assert len(bc.chain) == 1
+        assert bc.is_valid()
+
+    def test_nested_directory_reload(self, tmp_path):
+        """A blockchain in a nested directory can be created, extended, and reloaded."""
+        save_path = tmp_path / "x" / "y" / "z" / "blockchain.json"
+
+        bc1 = Blockchain(save_path=save_path)
+        bc1.create_block({"data": "test"})
+
+        bc2 = Blockchain(save_path=save_path)
+        assert len(bc2.chain) == 2
+        assert bc2.chain[1].data == {"data": "test"}
+        assert bc2.is_valid()
+
+    def test_nested_directory_corrupted_ledger_untouched(self, tmp_path):
+        """A corrupted ledger inside a nested directory must still fail closed."""
+        nested_dir = tmp_path / "deep" / "nested" / "path"
+        nested_dir.mkdir(parents=True)
+        save_path = nested_dir / "blockchain.json"
+        save_path.write_text("not valid json!!", encoding="utf-8")
+
+        with pytest.raises(BlockchainError):
+            Blockchain(save_path=save_path)
+
+        # The corrupted ledger must not be overwritten with a fresh genesis.
+        assert save_path.read_text(encoding="utf-8") == "not valid json!!"
+
+
+class TestBlockchainPublicSaveLocking:
+    """Task 2: public save() must go through the same lock as create_block()."""
+
+    def test_public_save_blocks_while_lock_held(self, tmp_path):
+        """save() must contend on the same lock as _locked(), not bypass it."""
+        import time
+
+        save_path = tmp_path / "blockchain.json"
+        bc = Blockchain(save_path=save_path)
+
+        hold_event = threading.Event()
+        release_event = threading.Event()
+        result = {}
+
+        def holder():
+            with bc._locked():
+                hold_event.set()
+                release_event.wait(timeout=5)
+
+        t_holder = threading.Thread(target=holder)
+        t_holder.start()
+        assert hold_event.wait(timeout=5)
+
+        def saver():
+            bc.save()
+            result["done"] = True
+
+        t_saver = threading.Thread(target=saver)
+        t_saver.start()
+        time.sleep(0.2)
+        # save() must still be blocked while the lock is held elsewhere.
+        assert "done" not in result
+
+        release_event.set()
+        t_saver.join(timeout=5)
+        t_holder.join(timeout=5)
+        assert result.get("done") is True
+
+    def test_concurrent_public_saves_no_corruption(self, tmp_path):
+        """Many threads calling the public save() concurrently lose no data
+        and never corrupt the file."""
+
+        save_path = tmp_path / "blockchain.json"
+        bc = Blockchain(save_path=save_path)
+        bc.create_block({"data": "seed"})
+
+        errors = []
+
+        def saver():
+            try:
+                for _ in range(10):
+                    bc.save()
+            except Exception as e:  # pragma: no cover - surfaced via errors list
+                errors.append(e)
+
+        threads = [threading.Thread(target=saver) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        reloaded = Blockchain(save_path=save_path)
+        assert reloaded.is_valid()
+        assert len(reloaded.chain) == len(bc.chain)
+
+    def test_concurrent_save_and_create_block(self, tmp_path):
+        """Concurrent save() and create_block() calls on one instance lose no blocks."""
+
+        save_path = tmp_path / "blockchain.json"
+        bc = Blockchain(save_path=save_path)
+
+        errors = []
+        blocks_per_creator = 5
+        num_creators = 3
+
+        def creator():
+            try:
+                for _ in range(blocks_per_creator):
+                    bc.create_block({"source": "creator"})
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        def saver():
+            try:
+                for _ in range(5):
+                    bc.save()
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        threads = (
+            [threading.Thread(target=creator) for _ in range(num_creators)]
+            + [threading.Thread(target=saver) for _ in range(3)]
+        )
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        reloaded = Blockchain(save_path=save_path)
+        assert reloaded.is_valid()
+        assert len(reloaded.chain) == 1 + num_creators * blocks_per_creator
+
+    def test_independent_instances_save_and_create_no_lost_updates(self, tmp_path):
+        """Independent Blockchain instances mixing create_block() and save() lose no updates."""
+
+        save_path = tmp_path / "blockchain.json"
+        Blockchain(save_path=save_path)  # establish genesis
+
+        num_instances = 6
+
+        def worker(n):
+            bc = Blockchain(save_path=save_path)
+            bc.create_block({"instance": n})
+            bc.save()  # redundant explicit save exercising the public API directly
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(num_instances)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        final = Blockchain(save_path=save_path)
+        assert len(final.chain) == 1 + num_instances
+        assert final.is_valid()
+
+    def test_no_partial_reads_during_concurrent_saves(self, tmp_path):
+        """A concurrent, unsynchronized reader never observes corrupt/partial JSON.
+
+        This reader deliberately bypasses the Blockchain class's locking
+        entirely (reading the raw file with plain ``open()``), to prove the
+        atomicity guarantee holds even against an uncooperative reader: it
+        may occasionally see a transient ``PermissionError`` from Windows'
+        file-sharing rules while a rename is in flight (the OS denying
+        access rather than exposing a half-written file — expected,
+        harmless, and not evidence of corruption), but it must never see
+        truncated or malformed JSON content.
+        """
+
+        save_path = tmp_path / "blockchain.json"
+        bc = Blockchain(save_path=save_path)
+
+        stop = threading.Event()
+        corruption_errors = []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    if save_path.exists():
+                        content = save_path.read_text(encoding="utf-8")
+                        if content:
+                            json.loads(content)
+                except json.JSONDecodeError as e:
+                    corruption_errors.append(e)
+                except OSError:
+                    # Transient Windows sharing-violation / POSIX ENOENT
+                    # race against a concurrent rename: the file was
+                    # momentarily inaccessible or mid-replace, not corrupt.
+                    pass
+
+        writer_errors = []
+
+        def writer():
+            try:
+                for i in range(20):
+                    bc.create_block({"i": i})
+            except Exception as e:  # pragma: no cover - surfaced via writer_errors
+                writer_errors.append(e)
+
+        t_reader = threading.Thread(target=reader)
+        t_writer = threading.Thread(target=writer)
+        t_reader.start()
+        t_writer.start()
+        t_writer.join(timeout=30)
+        stop.set()
+        t_reader.join(timeout=5)
+
+        assert writer_errors == []
+        assert corruption_errors == []
+        assert bc.is_valid()
+
+
+class _ExplodingFileLock:
+    """Test double whose acquire() always raises a given exception."""
+
+    def __init__(self, exc: Exception):
+        self._exc = exc
+
+    def acquire(self):
+        raise self._exc
+
+    def release(self):  # pragma: no cover - never reached if acquire() raises
+        pass
+
+
+class _ReleaseExplodingFileLock:
+    """Test double whose release() always raises, to test __exit__ cleanup."""
+
+    def acquire(self):
+        pass
+
+    def release(self):
+        raise OSError("simulated release failure")
+
+
+class TestDoubleLockCleanup:
+    """Task 3: _DoubleLock must never leave the thread lock permanently held."""
+
+    def test_thread_lock_released_on_filelock_timeout(self):
+        """A FileLockTimeout during acquire() must release the thread lock
+        and raise BlockchainError."""
+        thread_lock = threading.Lock()
+        file_lock = _ExplodingFileLock(FileLockTimeout("fake.lock"))
+        dl = _DoubleLock(thread_lock, file_lock)
+
+        with pytest.raises(BlockchainError):
+            with dl:
+                pass  # pragma: no cover - should never be entered
+
+        # The thread lock must be free, not stuck held.
+        acquired = thread_lock.acquire(blocking=False)
+        assert acquired is True
+        thread_lock.release()
+
+    def test_thread_lock_released_on_unexpected_acquire_error(self):
+        """An unexpected exception during file-lock acquire() still releases
+        the thread lock and propagates."""
+        thread_lock = threading.Lock()
+        file_lock = _ExplodingFileLock(OSError("simulated disk failure"))
+        dl = _DoubleLock(thread_lock, file_lock)
+
+        with pytest.raises(OSError):
+            with dl:
+                pass  # pragma: no cover
+
+        acquired = thread_lock.acquire(blocking=False)
+        assert acquired is True
+        thread_lock.release()
+
+    def test_thread_lock_released_on_release_error(self):
+        """A failure releasing the file lock must not prevent the thread
+        lock from being released."""
+        thread_lock = threading.Lock()
+        file_lock = _ReleaseExplodingFileLock()
+        dl = _DoubleLock(thread_lock, file_lock)
+
+        with pytest.raises(OSError):
+            with dl:
+                pass
+
+        acquired = thread_lock.acquire(blocking=False)
+        assert acquired is True
+        thread_lock.release()
+
+    def test_no_file_lock_still_releases_thread_lock(self):
+        """With no file lock configured (memory-only chain), the thread
+        lock is still released normally."""
+        thread_lock = threading.Lock()
+        dl = _DoubleLock(thread_lock, None)
+
+        with dl:
+            assert thread_lock.locked() is True
+
+        assert thread_lock.locked() is False
