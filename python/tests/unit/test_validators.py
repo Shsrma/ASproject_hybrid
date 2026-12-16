@@ -8,7 +8,6 @@ from blocksharecloud.services.validators import (
     PathValidator,
 )
 from blocksharecloud.exceptions import ValidationError
-from pathlib import Path
 
 
 class TestFileValidator:
@@ -50,6 +49,34 @@ class TestFileValidator:
         assert "@" not in result
         assert "#" not in result
         assert "$" not in result
+
+    def test_validate_filename_rejects_path_traversal(self):
+        """Filenames containing path separators or '..' must be rejected."""
+        for bad_name in ("../secret.txt", "..\\secret.txt", "foo..txt", "a/b.txt"):
+            with pytest.raises(ValidationError):
+                FileValidator.validate_filename(bad_name)
+
+    def test_validate_filename_rejects_null_bytes(self):
+        """Filenames containing null bytes must be rejected."""
+        for bad_name in ("evil\x00.txt", "\x00", "report.pdf\x00.txt"):
+            with pytest.raises(ValidationError):
+                FileValidator.validate_filename(bad_name)
+            with pytest.raises(ValidationError):
+                FileValidator.ensure_safe_filename_syntax(bad_name)
+
+    def test_validate_filename_rejects_windows_drive_qualified_names(self):
+        """Windows drive-qualified filenames must be rejected across platforms."""
+        for bad_name in ("C:evil.txt", "C:\\evil.txt", "C:/evil.txt", " d:report.pdf"):
+            with pytest.raises(ValidationError):
+                FileValidator.validate_filename(bad_name)
+            with pytest.raises(ValidationError):
+                FileValidator.ensure_safe_filename_syntax(bad_name)
+
+    def test_ensure_safe_filename_syntax_allows_valid_names(self):
+        """Ordinary safe filenames must pass syntax validation."""
+        for good_name in ("document.pdf", "my_file-2026.txt", "notes c.txt"):
+            FileValidator.ensure_safe_filename_syntax(good_name)
+            assert FileValidator.validate_filename(good_name) == good_name
 
     def test_validate_filename_too_long(self):
         """Test filename exceeding max length."""
@@ -140,6 +167,17 @@ class TestIPFSValidator:
         """Test hash with invalid characters."""
         with pytest.raises(ValidationError):
             IPFSValidator.validate_hash("Qm$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$")
+
+    def test_validate_hash_accepts_cidv1_base32(self):
+        """CIDv1 base32 (the form many nodes/providers return by default) must be accepted."""
+        # A real CIDv1 base32 dag-pb/sha256 CID.
+        valid_cidv1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+        IPFSValidator.validate_hash(valid_cidv1)
+
+    def test_validate_hash_rejects_short_cidv1_looking_string(self):
+        """A string merely starting with 'b' but too short must still be rejected."""
+        with pytest.raises(ValidationError):
+            IPFSValidator.validate_hash("bshort")
 
 
 class TestPathValidator:

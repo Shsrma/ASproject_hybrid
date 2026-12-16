@@ -3,6 +3,7 @@ Vercel serverless function entry point for BlockShareCloud Flask app.
 Maps HTTP requests to Flask application.
 """
 
+import base64
 import sys
 from pathlib import Path
 
@@ -31,10 +32,10 @@ def handler(request):
     """
     Vercel serverless function handler.
     Maps Vercel request/response to Flask WSGI application.
-    
+
     Args:
         request: Vercel request object
-        
+
     Returns:
         Response object with status, body, and headers
     """
@@ -46,9 +47,20 @@ def handler(request):
             data=request.body,
             headers=dict(request.headers) if request.headers else {}
         )
-        
-        return {
+
+        raw_body = response.get_data()
+        try:
+            body = raw_body.decode("utf-8")
+            is_base64 = False
+        except UnicodeDecodeError:
+            body = base64.b64encode(raw_body).decode("ascii")
+            is_base64 = True
+
+        result = {
             'statusCode': response.status_code,
-            'body': response.get_data(as_text=True),
+            'body': body,
             'headers': dict(response.headers)
         }
+        if is_base64:
+            result['isBase64Encoded'] = True
+        return result

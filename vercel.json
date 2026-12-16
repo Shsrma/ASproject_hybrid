@@ -8,19 +8,27 @@
     },
     "FLASK_APP": {
       "description": "Flask application entry point",
-      "default": "python.blocksharecloud.app:create_app"
+      "default": "blocksharecloud.app:create_app"
     },
     "IPFS_HOST": {
-      "description": "IPFS API host",
-      "default": "http://127.0.0.1"
+      "description": "External IPFS API base URL implementing Kubo's RPC operations (/api/v0/add, /api/v0/cat, /api/v0/pin/ls, /api/v0/object/stat) with Kubo's request/response shapes - a remote Kubo node you operate, or a provider endpoint you have verified is compatible with those exact operations (no specific provider's compatibility has been verified by this project; see docs/milestones/MILESTONE_3_IPFS_IMPLEMENTATION_AND_VERIFICATION_REPORT.md). Vercel functions cannot run a local IPFS daemon or rely on local disk between invocations, so this MUST point at an externally reachable, compatible API. There is no usable default in this environment - set it explicitly.",
+      "default": ""
     },
-    "IPFS_PORT": {
-      "description": "IPFS API port",
-      "default": "5001"
+    "IPFS_AUTH_TOKEN": {
+      "description": "Optional bearer token sent as Authorization: Bearer <token>. Adds credentials to requests only - does not by itself make a provider Kubo-RPC-compatible. Leave unset for endpoints needing no auth.",
+      "default": ""
+    },
+    "IPFS_API_KEY": {
+      "description": "Optional HTTP basic-auth key/username for the configured IPFS_HOST endpoint.",
+      "default": ""
+    },
+    "IPFS_API_SECRET": {
+      "description": "Optional HTTP basic-auth secret/password for the configured IPFS_HOST endpoint. Set alongside IPFS_API_KEY.",
+      "default": ""
     },
     "JAVA_API_URL": {
-      "description": "Java microservice URL",
-      "default": "http://localhost:9000"
+      "description": "Optional external Java verification service URL (leave unset on Vercel unless deployed separately)",
+      "default": ""
     },
     "UPLOAD_FOLDER": {
       "description": "Upload directory path",
@@ -43,15 +51,14 @@
       "default": "INFO"
     },
     "BLOCKCHAIN_PERSISTENCE": {
-      "description": "Enable blockchain persistence to file",
-      "default": "false"
+      "description": "Blockchain persistence mode ('memory' required on stateless Vercel functions; 'file' loses state across cold starts)",
+      "default": "memory"
     }
   },
-  "buildCommand": "pip install -r python/requirements.txt && cd java && mvn clean package -DskipTests",
-  "startCommand": "python -m gunicorn -w 4 -b 0.0.0.0:${PORT:-5000} python.blocksharecloud.app:create_app",
-  "functions": {
-    "api/**": {
-      "runtime": "python3.11"
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
     }
-  }
+  ]
 }

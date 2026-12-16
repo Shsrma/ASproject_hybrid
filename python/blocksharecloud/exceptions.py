@@ -19,6 +19,18 @@ class IPFSError(BlockShareCloudException):
     pass
 
 
+class IPFSNotFoundError(IPFSError):
+    """Raised when requested IPFS content does not exist or is unreachable."""
+
+    pass
+
+
+class IPFSPinError(IPFSError):
+    """Raised when pinning content on IPFS fails or cannot be confirmed."""
+
+    pass
+
+
 class BlockchainError(BlockShareCloudException):
     """Raised when blockchain operation fails."""
 

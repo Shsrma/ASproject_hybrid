@@ -92,6 +92,7 @@ target/
 .gradle/
 out/
 *.class
+dependency-reduced-pom.xml
 .classpath
 .factorypath
 .project

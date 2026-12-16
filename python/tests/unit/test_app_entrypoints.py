@@ -10,20 +10,12 @@ imports successfully.
 """
 
 import importlib.util
-import os
 import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from blocksharecloud.app import create_app
-from blocksharecloud.config import (
-    Config,
-    DevelopmentConfig,
-    ProductionConfig,
-    TestingConfig,
-)
+from blocksharecloud.config import TestingConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PYTHON_DIR = REPO_ROOT / "python"
@@ -125,6 +117,51 @@ class TestSupportedEntryPointsImport:
         result = module.handler(_FakeRequest())
         assert result["statusCode"] == 200
         assert "healthy" in result["body"]
+
+    def test_vercel_entrypoint_handler_handles_binary_response(self):
+        """Binary responses (e.g. downloaded files) must not raise UnicodeDecodeError."""
+        import base64
+
+        spec = importlib.util.spec_from_file_location(
+            "blockshare_api_index_binary", REPO_ROOT / "api" / "index.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        binary_route_name = "_test_binary_response_route"
+        if binary_route_name not in module.app.view_functions:
+            @module.app.route("/_test_binary", endpoint=binary_route_name)
+            def _binary():
+                return (
+                    b"\x89PNG\r\n\x1a\n\xff\xfe",
+                    200,
+                    {"Content-Type": "application/octet-stream"},
+                )
+
+        class _FakeBinaryRequest:
+            path = "/_test_binary"
+            method = "GET"
+            body = None
+            headers = {}
+
+        result = module.handler(_FakeBinaryRequest())
+        assert result["statusCode"] == 200
+        assert result.get("isBase64Encoded") is True
+        assert base64.b64decode(result["body"]) == b"\x89PNG\r\n\x1a\n\xff\xfe"
+
+    def test_create_app_normalizes_string_folder_configs(self, tmp_path):
+        """String folder overrides (e.g. from env/config) are normalized to Path."""
+        class _StrPathConfig(TestingConfig):
+            UPLOAD_FOLDER = str(tmp_path / "up")
+            DOWNLOAD_FOLDER = str(tmp_path / "dl")
+            LOG_DIR = str(tmp_path / "logs")
+            LOG_FILE = str(tmp_path / "logs" / "app.log")
+
+        app = create_app(_StrPathConfig)
+        assert isinstance(app.config["UPLOAD_FOLDER"], Path)
+        assert app.config["UPLOAD_FOLDER"].exists()
+        assert app.config["DOWNLOAD_FOLDER"].exists()
+        assert app.config["LOG_DIR"].exists()
 
 
 class TestImportsDoNotDependOnWorkingDirectory:

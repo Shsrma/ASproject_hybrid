@@ -54,16 +54,37 @@ def status():
     }
 
     try:
-        blockchain = Blockchain(db_path if use_file else None)
+        if use_file:
+            ledger_path = Path(db_path)
+            if not ledger_path.exists():
+                # Never create a fresh genesis ledger on disk as a side
+                # effect of a read-only /status check.
+                logger.warning("Persisted blockchain ledger does not exist yet")
+                blockchain_status.update({
+                    "available": False,
+                    "valid": False,
+                    "blocks": None,
+                })
+                return jsonify({
+                    "status": "ok",
+                    "blockchain": blockchain_status,
+                }), 200
+            blockchain = Blockchain(ledger_path)
+        else:
+            blockchain = current_app.extensions.get("memory_blockchain")
+            if blockchain is None:
+                blockchain = Blockchain(None)
+                current_app.extensions["memory_blockchain"] = blockchain
+
         blockchain_status.update({
             "available": True,
             "valid": blockchain.is_valid(),
             "blocks": len(blockchain.chain),
         })
-    except BlockchainError as e:
-        # A missing-but-expected or corrupted ledger means the blockchain
-        # subsystem is unhealthy, but the application itself is still up
-        # and able to serve this (and other) requests.
+    except (BlockchainError, OSError) as e:
+        # A missing-but-expected, unreadable, or corrupted ledger means
+        # the blockchain subsystem is unhealthy, but the application itself
+        # is still up and able to serve this (and other) requests.
         logger.error(f"Blockchain status check failed: {e}")
         blockchain_status.update({
             "available": False,

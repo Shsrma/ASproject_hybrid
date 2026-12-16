@@ -1,29 +1,58 @@
 """File upload and download routes."""
 
 import hashlib
-import io
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from flask import Blueprint, current_app, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 
 from blocksharecloud.core.blockchain import Blockchain
+from blocksharecloud.core.blockchain import Blockchain as _RealBlockchain
 from blocksharecloud.core.ipfs_client import IPFSClient
-from blocksharecloud.exceptions import (
-    ValidationError,
-    IPFSError,
-    FileNotFoundError,
-)
-from blocksharecloud.services.validators import FileValidator, IPFSValidator
+from blocksharecloud.exceptions import IPFSError, IPFSNotFoundError, ValidationError
 from blocksharecloud.services.java_bridge import JavaBridge
-from blocksharecloud.utils.hash_utils import calculate_file_hash, verify_file_hash
-from werkzeug.utils import secure_filename
+from blocksharecloud.services.validators import FileValidator, IPFSValidator, PathValidator
+from blocksharecloud.utils.hash_utils import verify_file_hash
 
 logger = logging.getLogger(__name__)
 
 bp = Blueprint("files", __name__)
+
+
+def _get_ipfs_client() -> IPFSClient:
+    """Build an IPFSClient from the app's configured host, timeout, and credentials."""
+    cfg = current_app.config
+    return IPFSClient(
+        cfg["IPFS_HOST"],
+        cfg["IPFS_TIMEOUT"],
+        auth_token=cfg.get("IPFS_AUTH_TOKEN"),
+        api_key=cfg.get("IPFS_API_KEY"),
+        api_secret=cfg.get("IPFS_API_SECRET"),
+        max_download_bytes=cfg.get("IPFS_MAX_DOWNLOAD_BYTES"),
+        verify_pin=cfg.get("IPFS_VERIFY_PIN", False),
+    )
+
+
+def _get_blockchain():
+    """Return the configured blockchain instance (file-backed or app-scoped memory)."""
+    persistence_mode = current_app.config.get("BLOCKCHAIN_PERSISTENCE", "memory")
+    db_path = current_app.config.get("BLOCKCHAIN_DB_PATH")
+    if persistence_mode == "file" and db_path:
+        return Blockchain(db_path)
+
+    cached = current_app.extensions.get("memory_blockchain")
+    if cached is not None:
+        return cached
+
+    bc = Blockchain(None)
+    # Only cache real Blockchain instances so tests patching
+    # blocksharecloud.routes.files.Blockchain continue to inject mocks cleanly.
+    if isinstance(bc, _RealBlockchain):
+        current_app.extensions["memory_blockchain"] = bc
+    return bc
 
 
 @bp.route("/upload", methods=["POST"])
@@ -62,23 +91,32 @@ def upload_file():
         file_hash = hashlib.sha256(file_data).hexdigest()
         logger.debug(f"Calculated SHA-256 hash: {file_hash}")
 
-        # Save file temporarily
-        upload_folder = current_app.config["UPLOAD_FOLDER"]
+        # Save file to a unique temporary path so concurrent uploads of the
+        # same filename never overwrite or unlink each other's temp files.
+        upload_folder = Path(current_app.config["UPLOAD_FOLDER"])
         upload_folder.mkdir(exist_ok=True, parents=True)
-        file_path = upload_folder / safe_filename
+        file_path = None
 
         try:
-            with open(file_path, "wb") as f:
-                f.write(file_data)
+            with tempfile.NamedTemporaryFile(
+                dir=upload_folder,
+                prefix="upload_",
+                suffix=f"_{safe_filename}",
+                delete=False,
+            ) as tmp_f:
+                tmp_f.write(file_data)
+                file_path = Path(tmp_f.name)
         except OSError as e:
             logger.error(f"Failed to save file: {e}")
+            if file_path is not None:
+                try:
+                    file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return jsonify({"error": "File save failed"}), 500
 
         # Upload to IPFS
-        ipfs = IPFSClient(
-            current_app.config["IPFS_HOST"],
-            current_app.config["IPFS_TIMEOUT"]
-        )
+        ipfs = _get_ipfs_client()
         try:
             ipfs_hash = ipfs.upload_file(file_path)
             logger.info(f"Uploaded {safe_filename} to IPFS: {ipfs_hash}")
@@ -88,13 +126,13 @@ def upload_file():
         finally:
             # Clean up temporary file
             try:
-                file_path.unlink()
+                file_path.unlink(missing_ok=True)
             except OSError as e:
                 logger.warning(f"Failed to delete temp file: {e}")
 
         # Record in blockchain
         try:
-            blockchain = Blockchain(current_app.config["BLOCKCHAIN_DB_PATH"])
+            blockchain = _get_blockchain()
             block_data = {
                 "file_name": safe_filename,
                 "ipfs_hash": ipfs_hash,
@@ -102,20 +140,27 @@ def upload_file():
                 "file_hash": file_hash,  # SHA-256 hash for integrity
                 "hash_algorithm": "sha256"
             }
-            blockchain.create_block(block_data)
+            created_block = blockchain.create_block(block_data)
             logger.info(f"Recorded {safe_filename} in blockchain")
         except Exception as e:
             logger.error(f"Blockchain record failed: {e}")
             return jsonify({"error": "Blockchain record failed"}), 500
 
-        # Verify with Java service (non-critical)
+        # Verify with Java service (non-critical, never blocks the upload).
+        #
+        # The Java service independently recomputes this block's hash from
+        # {index, timestamp, data, previous_hash} and compares it to the
+        # stored hash - it cannot do that without those fields, so the
+        # *full* persisted block (created_block.to_dict()) is sent here,
+        # not the bare metadata dict used to create it. Sending block_data
+        # alone would give Java nothing to verify a hash against.
         verify_result = None
         try:
             java_bridge = JavaBridge(
                 current_app.config["JAVA_API_URL"],
                 current_app.config["JAVA_API_TIMEOUT"]
             )
-            verify_result = java_bridge.verify_blockchain(block_data)
+            verify_result = java_bridge.verify_blockchain(created_block.to_dict())
         except Exception as e:
             logger.warning(f"Java verification unavailable: {e}")
 
@@ -135,7 +180,7 @@ def upload_file():
         # accessed) propagate to their own error handlers instead of being
         # swallowed here and reported as a generic 500.
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("Unexpected error in upload_file")
         return jsonify({"error": "Internal server error"}), 500
 
@@ -164,26 +209,46 @@ def download_file(ipfs_hash: str):
 
         # Find filename in blockchain
         try:
-            blockchain = Blockchain(current_app.config["BLOCKCHAIN_DB_PATH"])
+            blockchain = _get_blockchain()
             block = blockchain.get_block_by_ipfs_hash(ipfs_hash)
             if not block:
                 return jsonify({"error": "File not found"}), 404
 
-            original_filename = block.data.get("file_name")
+            original_filename = (
+                block.data.get("file_name") if isinstance(block.data, dict) else None
+            )
         except Exception as e:
             logger.error(f"Blockchain lookup failed: {e}")
             return jsonify({"error": "Lookup failed"}), 500
 
+        if not isinstance(original_filename, str):
+            logger.error(f"Missing or invalid filename metadata for {ipfs_hash}")
+            return jsonify({"error": "Invalid file metadata"}), 500
+
+        try:
+            FileValidator.ensure_safe_filename_syntax(original_filename)
+        except ValidationError:
+            logger.error(f"Unsafe filename in ledger metadata for {ipfs_hash}")
+            return jsonify({"error": "Invalid file metadata"}), 500
+
+        download_folder = Path(current_app.config["DOWNLOAD_FOLDER"])
+        download_folder.mkdir(exist_ok=True, parents=True)
+
+        safe_download_name = original_filename
+        final_path = download_folder / safe_download_name
+        if not PathValidator.is_safe_path(download_folder, final_path):
+            logger.error(f"Unsafe filename in ledger metadata for {ipfs_hash}")
+            return jsonify({"error": "Invalid file metadata"}), 500
+
         # Download from IPFS
-        download_folder = current_app.config["DOWNLOAD_FOLDER"]
-        ipfs = IPFSClient(
-            current_app.config["IPFS_HOST"],
-            current_app.config["IPFS_TIMEOUT"]
-        )
+        ipfs = _get_ipfs_client()
 
         try:
             temp_path = ipfs.download_file(ipfs_hash, download_folder)
             logger.info(f"Downloaded {ipfs_hash} from IPFS")
+        except IPFSNotFoundError as e:
+            logger.warning(f"IPFS content not found: {e}")
+            return jsonify({"error": "File not found on IPFS"}), 404
         except IPFSError as e:
             logger.error(f"IPFS download failed: {e}")
             return jsonify({"error": "Download failed"}), 502
@@ -191,13 +256,13 @@ def download_file(ipfs_hash: str):
         # Verify file hash if stored in blockchain
         expected_hash = block.data.get("file_hash")
         hash_algorithm = block.data.get("hash_algorithm", "sha256")
-        
+
         if expected_hash:
             if not verify_file_hash(temp_path, expected_hash, hash_algorithm):
                 logger.error(f"File hash mismatch for {ipfs_hash}")
                 # Clean up corrupted file
                 try:
-                    Path(temp_path).unlink()
+                    Path(temp_path).unlink(missing_ok=True)
                 except OSError:
                     pass
                 return jsonify({
@@ -206,29 +271,31 @@ def download_file(ipfs_hash: str):
             logger.info(f"File hash verified for {ipfs_hash}")
 
         # Move into place under its original filename. os.replace (unlike
-        # Path.rename/os.rename) is documented to atomically overwrite an
-        # existing destination on both POSIX and Windows; repeated
-        # downloads of the same file previously failed on Windows with
-        # WinError 183 ("Cannot create a file when that file already
-        # exists") because rename() there refuses to replace an existing
-        # destination. Re-downloading the same file is expected to
-        # overwrite its own previous download output.
-        final_path = download_folder / original_filename
+        # Path.rename/os.rename) atomically overwrites an existing destination
+        # on both POSIX and Windows so repeated downloads succeed.
         try:
             os.replace(temp_path, final_path)
         except OSError as e:
             logger.error(f"Failed to move downloaded file into place: {e}")
+            try:
+                Path(temp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
             return jsonify({"error": "File operation failed"}), 500
 
         try:
-            return send_file(final_path, as_attachment=True)
+            return send_file(
+                final_path,
+                as_attachment=True,
+                download_name=safe_download_name,
+            )
         except Exception as e:
             logger.error(f"Failed to send file: {e}")
             return jsonify({"error": "Send failed"}), 500
 
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("Unexpected error in download_file")
         return jsonify({"error": "Internal server error"}), 500
 
@@ -236,7 +303,10 @@ def download_file(ipfs_hash: str):
 @bp.errorhandler(413)
 def handle_large_file(e):
     """Handle file too large error."""
-    max_size = current_app.config["MAX_CONTENT_LENGTH"] / (1024 * 1024)
-    return jsonify({
-        "error": f"File exceeds maximum size of {max_size}MB"
-    }), 413
+    max_bytes = current_app.config.get("MAX_CONTENT_LENGTH")
+    if max_bytes:
+        max_size = max_bytes / (1024 * 1024)
+        msg = f"File exceeds maximum size of {max_size}MB"
+    else:
+        msg = "File exceeds maximum allowed size"
+    return jsonify({"error": msg}), 413

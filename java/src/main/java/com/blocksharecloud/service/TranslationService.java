@@ -1,9 +1,15 @@
 package com.blocksharecloud.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 /**
  * Service for translation operations.
  */
 public class TranslationService {
+
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     /**
      * Translate text to target language.
@@ -13,32 +19,17 @@ public class TranslationService {
      * @return JSON response with translated text
      */
     public String translate(String text, String lang) {
+        String safeText = text != null ? text : "";
+        String safeLang = (lang != null && !lang.isBlank()) ? lang : "en";
+        ObjectNode node = OBJECT_MAPPER.createObjectNode();
+        node.put("text", safeText);
+        node.put("lang", safeLang);
+        // Placeholder: return original text until external translation API is configured
+        node.put("translated", safeText);
         try {
-            // This is a placeholder - implement actual translation logic
-            // or call a translation API
-            return String.format(
-                    "{ \"text\": \"%s\", \"lang\": \"%s\", \"translated\": \"%s\" }",
-                    escapeJson(text),
-                    lang,
-                    escapeJson(text) // Placeholder: return original text
-            );
-        } catch (Exception e) {
-            return "{ \"error\": \"Translation failed: " + e.getMessage() + "\" }";
+            return OBJECT_MAPPER.writeValueAsString(node);
+        } catch (JsonProcessingException e) {
+            return "{\"error\":\"Translation serialization failed\"}";
         }
-    }
-
-    /**
-     * Escape JSON special characters.
-     *
-     * @param text Text to escape
-     * @return Escaped text safe for JSON
-     */
-    private String escapeJson(String text) {
-        return text
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
     }
 }

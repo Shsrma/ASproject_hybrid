@@ -1,18 +1,24 @@
 """Main Flask application factory."""
 
-import logging
 import os
-from logging import Formatter
+import sys
+from pathlib import Path
 
-from flask import Flask
+# Support running `python blocksharecloud/app.py` directly by ensuring the
+# parent `python/` directory is on sys.path before package-absolute imports.
+if __package__ in (None, ""):
+    _PYTHON_DIR = str(Path(__file__).resolve().parent.parent)
+    if _PYTHON_DIR not in sys.path:
+        sys.path.insert(0, _PYTHON_DIR)
 
-from blocksharecloud.config import (
-    Config,
+from flask import Flask, jsonify  # noqa: E402
+
+from blocksharecloud.config import (  # noqa: E402
     DevelopmentConfig,
     ProductionConfig,
     TestingConfig,
 )
-from blocksharecloud.logger import setup_logger
+from blocksharecloud.logger import setup_logger  # noqa: E402
 
 
 def create_app(config_class=None):
@@ -50,10 +56,11 @@ def create_app(config_class=None):
     # Load configuration
     app.config.from_object(config_class)
 
-    # Ensure directories exist
-    app.config["UPLOAD_FOLDER"].mkdir(exist_ok=True, parents=True)
-    app.config["DOWNLOAD_FOLDER"].mkdir(exist_ok=True, parents=True)
-    app.config["LOG_DIR"].mkdir(exist_ok=True, parents=True)
+    # Normalize directory settings to Path and ensure they exist
+    for folder_key in ("UPLOAD_FOLDER", "DOWNLOAD_FOLDER", "LOG_DIR"):
+        folder_path = Path(app.config[folder_key])
+        folder_path.mkdir(exist_ok=True, parents=True)
+        app.config[folder_key] = folder_path
 
     # Setup logging
     logger = setup_logger(
@@ -78,6 +85,16 @@ def create_app(config_class=None):
     def not_found(e):
         return {"error": "Not found"}, 404
 
+    @app.errorhandler(413)
+    def payload_too_large(e):
+        max_bytes = app.config.get("MAX_CONTENT_LENGTH")
+        if max_bytes:
+            max_mb = max_bytes / (1024 * 1024)
+            msg = f"File exceeds maximum size of {max_mb}MB"
+        else:
+            msg = "File exceeds maximum allowed size"
+        return jsonify({"error": msg}), 413
+
     @app.errorhandler(500)
     def server_error(e):
         logger.exception("Internal server error")
@@ -92,4 +109,4 @@ def create_app(config_class=None):
 
 if __name__ == "__main__":
     app = create_app()
-    app.run(debug=True)
+    app.run(debug=True, load_dotenv=False)
