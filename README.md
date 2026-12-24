@@ -231,4 +231,8 @@ See [SECURITY.md](SECURITY.md) for implemented validation/integrity/locking cont
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). No repository `LICENSE` file is currently present on disk (README badges/headers avoid fabricating unverified license text).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+Released under the [MIT License](LICENSE).
